@@ -2,10 +2,13 @@ use std::collections::BTreeSet;
 
 use burn::{
     config::{Config, config_to_json},
-    module::{Lora, Module, ModuleMapper, Param, ParamId},
+    module::{Lora, Module, ModuleMapper, Param, ParamId, QLora, Quantizer},
     nn::Initializer,
     optim::{GradientsParams, SgdConfig},
-    tensor::{Bool, DType, Device, FloatDType, Tensor, Tolerance},
+    tensor::{
+        Bool, DType, Device, FloatDType, Tensor, Tolerance,
+        quantization::{Calibration, QuantValue},
+    },
 };
 use burn_dinov3::{
     DinoVisionTransformer, DinoVisionTransformerConfig, FfnConfig, LVD1689M_MEAN, LVD1689M_STD,
@@ -818,9 +821,13 @@ fn native_burn_lora_param_groups_target_mlp_and_swiglu_blocks() {
     let x_valid = x.clone().without_autodiff();
 
     for ffn_layer in [FfnConfig::Mlp, FfnConfig::SwiGlu { align_to: 8 }] {
-        let base = DinoVisionTransformerConfig::new(2, 8, 1, 2, 2, 2.0)
+        let mut base = DinoVisionTransformerConfig::new(2, 8, 1, 2, 2, 2.0)
             .with_ffn_layer(ffn_layer)
             .init(&device);
+        for block in &mut base.blocks {
+            block.ls1.gamma = Initializer::Ones.init([8], &device);
+            block.ls2.gamma = Initializer::Ones.init([8], &device);
+        }
 
         // `qkv_weights()` targets only `attn.qkv.linear.weight`.
         let qkv_only = base
@@ -889,11 +896,16 @@ fn native_burn_lora_param_groups_target_mlp_and_swiglu_blocks() {
         }
 
         // `all_linear_weights()` targets attention + MLP linear weights and trains cleanly.
+        let baseline = base.valid().forward(x_valid.clone(), None);
         let all = base
             .freeze()
             .apply_lora(Lora::new(2, 4.0).set_param_group(all_linear_weights()));
         assert!(all.patch_embed.proj.weight.adapter().is_none());
-        let grads = all.forward_cls(x.clone(), None).sum().backward();
+        let grads = all
+            .forward_cls(x.clone(), None)
+            .select_dim::<1>(1, 0)
+            .sum()
+            .backward();
         for block in &all.blocks {
             let qkv_adapter = block.attn.qkv.linear.weight.adapter().unwrap();
             let proj_adapter = block.attn.proj.weight.adapter().unwrap();
@@ -916,7 +928,12 @@ fn native_burn_lora_param_groups_target_mlp_and_swiglu_blocks() {
             }
         }
 
+        let mut optim = SgdConfig::new().init();
+        let grad_params = GradientsParams::from_grads(grads, &all);
+        let all = optim.step(0.5, all, grad_params);
+
         let pre_merge = all.valid().forward(x_valid.clone(), None);
+        assert_ne!(pre_merge.clone().into_data(), baseline.into_data());
         let merged = all.valid().materialize();
         assert!(merged.blocks[0].attn.qkv.linear.weight.adapter().is_none());
         merged
@@ -924,6 +941,231 @@ fn native_burn_lora_param_groups_target_mlp_and_swiglu_blocks() {
             .into_data()
             .assert_approx_eq::<f32>(&pre_merge.into_data(), Tolerance::default());
     }
+}
+
+#[test]
+#[should_panic(expected = "RoPE grid dimensions must be positive")]
+fn rope_panics_on_zero_grid_dimension() {
+    let device = Device::flex();
+    let rope = burn_dinov3::model::RopePositionEmbedding::new(8, 2, 100.0, &device);
+    let _ = rope.forward(0, 2);
+}
+
+#[test]
+fn apply_qlora_works_with_default_and_scoped_quantizers() {
+    let device = Device::flex().autodiff();
+    let x = Tensor::arange(0..48, &device).float().reshape([1, 3, 4, 4]) / 48.0;
+    let x_valid = x.clone().without_autodiff();
+    let scheme = device
+        .settings()
+        .quantization
+        .scheme
+        .with_value(QuantValue::Q8S);
+
+    for scoped in [false, true] {
+        let base = DinoVisionTransformerConfig::new(2, 8, 1, 1, 2, 2.0).init(&device);
+        let mut quantizer = Quantizer::new(Calibration::MinMax, scheme);
+        if scoped {
+            quantizer.set_param_group(attention_weights());
+        }
+        let lora = Lora::new(2, 4.0).set_param_group(attention_weights());
+        let model = base.freeze().apply_qlora(QLora::new(lora, quantizer));
+
+        assert!(matches!(
+            model.blocks[0].attn.qkv.linear.weight.base().dtype(),
+            DType::QFloat(_)
+        ));
+        if scoped {
+            assert_eq!(model.rope_embed.periods.val().dtype(), DType::F32);
+            assert_eq!(
+                model.blocks[0]
+                    .attn
+                    .qkv
+                    .linear
+                    .bias
+                    .as_ref()
+                    .unwrap()
+                    .val()
+                    .dtype(),
+                DType::F32
+            );
+        } else {
+            assert!(matches!(
+                model.blocks[0]
+                    .attn
+                    .qkv
+                    .linear
+                    .bias
+                    .as_ref()
+                    .unwrap()
+                    .val()
+                    .dtype(),
+                DType::QFloat(_)
+            ));
+        }
+
+        let grads = model
+            .forward_cls(x.clone(), None)
+            .select_dim::<1>(1, 0)
+            .sum()
+            .backward();
+        let qkv_adapter = model.blocks[0].attn.qkv.linear.weight.adapter().unwrap();
+        assert!(qkv_adapter.a.val().grad(&grads).is_some());
+        assert!(qkv_adapter.b.val().grad(&grads).is_some());
+
+        let mut optim = SgdConfig::new().init();
+        let grad_params = GradientsParams::from_grads(grads, &model);
+        let model = optim.step(0.5, model, grad_params);
+
+        let before_merge = model.valid().forward(x_valid.clone(), None);
+        assert_eq!(before_merge.dtype(), DType::F32);
+        let merged = model.valid().materialize();
+        assert!(merged.blocks[0].attn.qkv.linear.weight.adapter().is_none());
+        merged
+            .forward(x_valid.clone(), None)
+            .into_data()
+            .assert_approx_eq::<f32>(&before_merge.into_data(), Tolerance::absolute(1e-4));
+    }
+}
+
+#[test]
+fn qkv_lora_f16_adapter_on_f32_base_preserves_base_dtype() {
+    let device = Device::flex().autodiff();
+    let mut base = DinoVisionTransformerConfig::new(2, 8, 1, 1, 2, 2.0).init(&device);
+    for block in &mut base.blocks {
+        block.ls1.gamma = Initializer::Ones.init([8], &device);
+        block.ls2.gamma = Initializer::Ones.init([8], &device);
+    }
+    let x = Tensor::arange(0..48, &device).float().reshape([1, 3, 4, 4]) / 48.0;
+    let x_valid = x.clone().without_autodiff();
+    let baseline = base.valid().forward(x_valid.clone(), None);
+
+    let model = base
+        .freeze()
+        .apply_reparameterization(QkvLora::new(2, 4.0).set_dtype(FloatDType::F16));
+
+    assert_eq!(model.blocks[0].attn.qkv.linear.weight.base().dtype(), DType::F32);
+    let adapter = model.blocks[0]
+        .attn
+        .qkv
+        .linear
+        .weight
+        .reparameterization::<QkvLoraAdapter>()
+        .unwrap();
+    assert_eq!(adapter.a_q.val().dtype(), DType::F16);
+    assert_eq!(adapter.b_q.val().dtype(), DType::F16);
+    assert_eq!(adapter.a_v.val().dtype(), DType::F16);
+    assert_eq!(adapter.b_v.val().dtype(), DType::F16);
+
+    let out = model.forward_cls(x.clone(), None);
+    assert_eq!(out.dtype(), DType::F32);
+
+    let grads = out.select_dim::<1>(1, 0).sum().backward();
+    assert!(model.blocks[0].attn.qkv.linear.weight.base().grad(&grads).is_none());
+    assert!(adapter.a_q.val().grad(&grads).is_some());
+    assert!(adapter.b_q.val().grad(&grads).is_some());
+    assert!(adapter.a_v.val().grad(&grads).is_some());
+    assert!(adapter.b_v.val().grad(&grads).is_some());
+
+    let mut optim = SgdConfig::new().init();
+    let grad_params = GradientsParams::from_grads(grads, &model);
+    let model = optim.step(0.5, model, grad_params);
+
+    let before_merge = model.valid().forward(x_valid.clone(), None);
+    assert_eq!(before_merge.dtype(), DType::F32);
+    assert_ne!(before_merge.clone().into_data(), baseline.into_data());
+
+    let merged = model.valid().materialize();
+    assert_eq!(
+        merged.blocks[0].attn.qkv.linear.weight.val().dtype(),
+        DType::F32
+    );
+    let after_merge = merged.forward(x_valid, None);
+    assert_eq!(after_merge.dtype(), DType::F32);
+    after_merge
+        .into_data()
+        .assert_approx_eq::<f32>(&before_merge.into_data(), Tolerance::absolute(1e-4));
+}
+
+#[test]
+fn qkv_lora_adapter_round_trips_across_record_and_stores() {
+    use burn::store::{BurnpackStore, ModuleSnapshot, SafetensorsStore};
+
+    let device = Device::flex().autodiff();
+    let x = Tensor::arange(0..48, &device).float().reshape([1, 3, 4, 4]) / 48.0;
+    let x_valid = x.clone().without_autodiff();
+    let config = DinoVisionTransformerConfig::new(2, 8, 1, 2, 2, 2.0);
+    let mut base = config.init(&device);
+    for block in &mut base.blocks {
+        block.ls1.gamma = Initializer::Ones.init([8], &device);
+        block.ls2.gamma = Initializer::Ones.init([8], &device);
+    }
+    let baseline = base.valid().forward(x_valid.clone(), None);
+
+    let trained = {
+        let model = base
+            .clone()
+            .freeze()
+            .apply_reparameterization(QkvLora::new(2, 4.0));
+        let grads = model
+            .forward_cls(x.clone(), None)
+            .select_dim::<1>(1, 0)
+            .sum()
+            .backward();
+        let mut optim = SgdConfig::new().init();
+        let grad_params = GradientsParams::from_grads(grads, &model);
+        optim.step(0.5, model, grad_params).valid()
+    };
+
+    let expected = trained.forward(x_valid.clone(), None);
+    assert_ne!(expected.clone().into_data(), baseline.into_data());
+
+    let eval_device = Device::flex();
+    let fresh_adapted = || {
+        config
+            .init(&eval_device)
+            .freeze()
+            .apply_reparameterization(QkvLora::new(2, 4.0))
+    };
+
+    // 1. ModuleRecord round-trip
+    let via_record = fresh_adapted().load_record(trained.clone().into_record());
+    via_record
+        .forward(x_valid.clone(), None)
+        .into_data()
+        .assert_approx_eq::<f32>(&expected.clone().into_data(), Tolerance::default());
+
+    // 2. BurnpackStore round-trip
+    let mut bpk_save = BurnpackStore::from_bytes(None);
+    trained.save_into(&mut bpk_save).unwrap();
+    let bpk_bytes = bpk_save.get_bytes().unwrap();
+    let mut bpk_load = BurnpackStore::from_bytes(Some(bpk_bytes));
+    let mut via_bpk = fresh_adapted();
+    let bpk_res = via_bpk.load_from(&mut bpk_load).unwrap();
+    assert!(
+        bpk_res.missing.is_empty() && bpk_res.unused.is_empty() && bpk_res.errors.is_empty(),
+        "{bpk_res}"
+    );
+    via_bpk
+        .forward(x_valid.clone(), None)
+        .into_data()
+        .assert_approx_eq::<f32>(&expected.clone().into_data(), Tolerance::default());
+
+    // 3. SafetensorsStore round-trip
+    let mut st_save = SafetensorsStore::from_bytes(None);
+    trained.save_into(&mut st_save).unwrap();
+    let st_bytes = st_save.get_bytes().unwrap();
+    let mut st_load = SafetensorsStore::from_bytes(Some(st_bytes));
+    let mut via_st = fresh_adapted();
+    let st_res = via_st.load_from(&mut st_load).unwrap();
+    assert!(
+        st_res.missing.is_empty() && st_res.unused.is_empty() && st_res.errors.is_empty(),
+        "{st_res}"
+    );
+    via_st
+        .forward(x_valid, None)
+        .into_data()
+        .assert_approx_eq::<f32>(&expected.into_data(), Tolerance::default());
 }
 
 #[test]
@@ -1084,29 +1326,370 @@ fn meta_qkv_key_remap_matches_upstream_qkv_keys() {
 }
 
 #[cfg(feature = "pytorch")]
-#[test]
-fn meta_pytorch_load_error_reports_missing_file_and_incomplete_result() {
-    use burn::store::ApplyResult;
-    use burn_dinov3::{MetaLoadError, meta_pytorch_store};
+mod pytorch_tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
 
-    let device = Device::flex();
-    let mut model = DinoVisionTransformerConfig::new(2, 8, 0, 1, 2, 2.0).init(&device);
-    let _store = meta_pytorch_store("/nonexistent/dinov3_checkpoint.pth");
+    use burn::{
+        store::{ApplyResult, BurnToPyTorchAdapter, ModuleSnapshot, bridge},
+        tensor::{DType, Device, Tensor, Tolerance},
+    };
+    use burn_dinov3::{DinoVisionTransformerConfig, MetaLoadError, meta_pytorch_store};
 
-    let err = model
-        .load_meta_pytorch("/nonexistent/dinov3_checkpoint.pth")
-        .unwrap_err();
-    assert!(matches!(err, MetaLoadError::Store(_)));
-    assert!(!err.to_string().is_empty());
-    let _: &dyn std::error::Error = &err;
+    static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-    let incomplete = MetaLoadError::Incomplete(ApplyResult {
-        applied: Vec::new(),
-        skipped: Vec::new(),
-        missing: vec![("norm.gamma".to_string(), "Struct:LayerNorm".to_string())],
-        unused: vec!["extra.weight".to_string()],
-        errors: Vec::new(),
-    });
-    assert!(!incomplete.to_string().is_empty());
-    let _: &dyn std::error::Error = &incomplete;
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(name: &str) -> Self {
+            let dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .expect("test binary parent directory");
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("burn_dinov3_test_{}_{}_{name}", std::process::id(), id));
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut buf = Vec::new();
+        let mut central = Vec::new();
+
+        for (name, data) in entries {
+            let offset = buf.len() as u32;
+            let name_bytes = name.as_bytes();
+            let crc = crc32(data);
+            let size = data.len() as u32;
+
+            // Local file header
+            buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes()); // stored
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(name_bytes);
+            buf.extend_from_slice(data);
+
+            // Central directory entry
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+
+        let central_offset = buf.len() as u32;
+        let central_size = central.len() as u32;
+        buf.extend_from_slice(&central);
+
+        // End of central directory
+        let count = entries.len() as u16;
+        buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&central_size.to_le_bytes());
+        buf.extend_from_slice(&central_offset.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        fs::write(path, buf).unwrap();
+    }
+
+    fn push_binunicode(pkl: &mut Vec<u8>, s: &str) {
+        pkl.push(b'X');
+        pkl.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        pkl.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_binint(pkl: &mut Vec<u8>, val: usize) {
+        pkl.push(b'J');
+        pkl.extend_from_slice(&(val as i32).to_le_bytes());
+    }
+
+    fn write_pytorch_pth(path: &Path, tensors: &[(String, &str, Vec<usize>, Vec<u8>)]) {
+        let mut pkl = Vec::new();
+        pkl.extend_from_slice(&[0x80, 0x02]); // PROTO 2
+        pkl.push(b'}'); // EMPTY_DICT
+        pkl.push(b'('); // MARK
+
+        let mut storage_entries: Vec<(String, &[u8])> = Vec::with_capacity(tensors.len());
+        for (idx, (name, storage_type, shape, bytes)) in tensors.iter().enumerate() {
+            let numel: usize = shape.iter().product();
+            let mut strides = vec![1usize; shape.len()];
+            for i in (0..shape.len().saturating_sub(1)).rev() {
+                strides[i] = strides[i + 1] * shape[i + 1];
+            }
+            let key = idx.to_string();
+
+            push_binunicode(&mut pkl, name);
+            pkl.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n");
+            pkl.push(b'(');
+            // Persistent storage ID tuple
+            pkl.push(b'(');
+            push_binunicode(&mut pkl, "storage");
+            pkl.extend_from_slice(format!("ctorch\n{storage_type}\n").as_bytes());
+            push_binunicode(&mut pkl, &key);
+            push_binunicode(&mut pkl, "cpu");
+            push_binint(&mut pkl, numel);
+            pkl.push(b't');
+            pkl.push(b'Q'); // BINPERSID
+            // storage_offset = 0
+            pkl.extend_from_slice(&[b'K', 0]);
+            // size tuple
+            pkl.push(b'(');
+            for &dim in shape {
+                push_binint(&mut pkl, dim);
+            }
+            pkl.push(b't');
+            // stride tuple
+            pkl.push(b'(');
+            for &stride in &strides {
+                push_binint(&mut pkl, stride);
+            }
+            pkl.push(b't');
+            // requires_grad = False
+            pkl.push(0x89);
+            // backward_hooks = OrderedDict()
+            pkl.extend_from_slice(b"ccollections\nOrderedDict\n)R");
+            pkl.push(b't');
+            pkl.push(b'R');
+
+            storage_entries.push((format!("archive/data/{key}"), bytes.as_slice()));
+        }
+
+        pkl.push(b'u'); // SETITEMS
+        pkl.push(b'.'); // STOP
+
+        let mut zip_entries: Vec<(&str, &[u8])> = Vec::with_capacity(storage_entries.len() + 2);
+        zip_entries.push(("archive/data.pkl", pkl.as_slice()));
+        zip_entries.push(("archive/version", b"3\n"));
+        for (name, bytes) in &storage_entries {
+            zip_entries.push((name.as_str(), *bytes));
+        }
+        write_stored_zip(path, &zip_entries);
+    }
+
+    fn export_meta_vit_tensors(
+        model: &burn_dinov3::DinoVisionTransformer,
+        bf16_rope_periods: bool,
+    ) -> Vec<(String, &'static str, Vec<usize>, Vec<u8>)> {
+        let collected = model.collect(None, Some(Box::new(BurnToPyTorchAdapter)), true);
+        collected
+            .into_iter()
+            .map(|tensor| {
+                let mut name = tensor.name.clone();
+                if let Some(prefix) = name.strip_suffix(".attn.qkv.linear.weight") {
+                    name = format!("{prefix}.attn.qkv.weight");
+                } else if let Some(prefix) = name.strip_suffix(".attn.qkv.linear.bias") {
+                    name = format!("{prefix}.attn.qkv.bias");
+                }
+                let data = bridge::into_data(tensor).unwrap();
+                let shape = data.shape().to_vec();
+                if bf16_rope_periods && name == "rope_embed.periods" {
+                    let bf16 = data.convert_dtype(DType::BF16);
+                    (name, "BFloat16Storage", shape, bf16.as_bytes().to_vec())
+                } else {
+                    (name, "FloatStorage", shape, data.as_bytes().to_vec())
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn meta_pytorch_load_error_reports_missing_file_and_incomplete_result() {
+        let device = Device::flex();
+        let mut model = DinoVisionTransformerConfig::new(2, 8, 0, 1, 2, 2.0).init(&device);
+        let _store = meta_pytorch_store("/nonexistent/dinov3_checkpoint.pth");
+
+        let err = model
+            .load_meta_pytorch("/nonexistent/dinov3_checkpoint.pth")
+            .unwrap_err();
+        assert!(matches!(err, MetaLoadError::Store(_)));
+        assert!(!err.to_string().is_empty());
+        let _: &dyn std::error::Error = &err;
+
+        let incomplete = MetaLoadError::Incomplete(ApplyResult {
+            applied: Vec::new(),
+            skipped: Vec::new(),
+            missing: vec![("norm.gamma".to_string(), "Struct:LayerNorm".to_string())],
+            unused: vec!["extra.weight".to_string()],
+            errors: Vec::new(),
+        });
+        assert!(!incomplete.to_string().is_empty());
+        let _: &dyn std::error::Error = &incomplete;
+    }
+
+    #[test]
+    fn load_meta_pytorch_widens_bf16_rope_periods_to_f32_on_host() {
+        let device = Device::flex();
+        let config = DinoVisionTransformerConfig::new(2, 8, 1, 1, 2, 2.0);
+        let source = config.init(&device);
+        let expected_periods_f32 = source
+            .rope_embed
+            .periods
+            .val()
+            .into_data()
+            .convert_dtype(DType::BF16)
+            .convert_dtype(DType::F32);
+
+        let pth = TempFile::new("vit_bf16_rope.pth");
+        let tensors = export_meta_vit_tensors(&source, true);
+        write_pytorch_pth(pth.path(), &tensors);
+
+        let mut loaded = config.init(&device);
+        let result = loaded.load_meta_pytorch(pth.path()).unwrap();
+        assert!(
+            result.missing.is_empty() && result.unused.is_empty() && result.errors.is_empty(),
+            "{result}"
+        );
+        assert_eq!(loaded.rope_embed.periods.val().dtype(), DType::F32);
+        assert_eq!(
+            loaded.rope_embed.periods.val().into_data(),
+            expected_periods_f32
+        );
+
+        let x = Tensor::arange(0..48, &device).float().reshape([1, 3, 4, 4]) / 48.0;
+        let out = loaded.forward(x.clone(), None);
+        assert_eq!(out.dims(), [1, 6, 8]);
+        assert_eq!(out.dtype(), DType::F32);
+        out.into_data()
+            .assert_approx_eq::<f32>(&source.forward(x, None).into_data(), Tolerance::absolute(1e-2));
+    }
+
+    #[test]
+    fn load_meta_pytorch_rejects_incomplete_or_mismatched_without_mutating_self() {
+        let device = Device::flex();
+        let config = DinoVisionTransformerConfig::new(2, 8, 1, 2, 2, 2.0);
+        let source = config.init(&device);
+        let base_tensors = export_meta_vit_tensors(&source, true);
+
+        let mut target = config.init(&device);
+        let original_cls = target.cls_token.val().into_data();
+        let original_proj = target.patch_embed.proj.weight.val().into_data();
+        let original_qkv = target.blocks[0].attn.qkv.linear.weight.val().into_data();
+        let original_periods = target.rope_embed.periods.val().into_data();
+
+        // 1. Missing tensor -> MetaLoadError::Incomplete with non-empty `missing`, self untouched.
+        let mut missing_tensors = base_tensors.clone();
+        missing_tensors.retain(|(name, ..)| name != "norm.weight");
+        let pth_missing = TempFile::new("vit_missing.pth");
+        write_pytorch_pth(pth_missing.path(), &missing_tensors);
+        let err = target.load_meta_pytorch(pth_missing.path()).unwrap_err();
+        match err {
+            MetaLoadError::Incomplete(res) => assert!(!res.missing.is_empty(), "{res}"),
+            other => panic!("expected MetaLoadError::Incomplete for missing tensor, got {other:?}"),
+        }
+        assert_eq!(target.cls_token.val().into_data(), original_cls);
+        assert_eq!(target.patch_embed.proj.weight.val().into_data(), original_proj);
+        assert_eq!(
+            target.blocks[0].attn.qkv.linear.weight.val().into_data(),
+            original_qkv
+        );
+        assert_eq!(target.rope_embed.periods.val().into_data(), original_periods);
+
+        // 2. Shape mismatch -> MetaLoadError::Incomplete with non-empty `errors`, self untouched.
+        let mut bad_shape_tensors = base_tensors.clone();
+        for (name, _, shape, bytes) in &mut bad_shape_tensors {
+            if name == "cls_token" {
+                *shape = vec![1, 1, 4];
+                *bytes = vec![0u8; 4 * 4];
+            }
+        }
+        let pth_shape = TempFile::new("vit_bad_shape.pth");
+        write_pytorch_pth(pth_shape.path(), &bad_shape_tensors);
+        let err = target.load_meta_pytorch(pth_shape.path()).unwrap_err();
+        match err {
+            MetaLoadError::Incomplete(res) => assert!(!res.errors.is_empty(), "{res}"),
+            other => panic!("expected MetaLoadError::Incomplete for shape mismatch, got {other:?}"),
+        }
+        assert_eq!(target.cls_token.val().into_data(), original_cls);
+        assert_eq!(target.patch_embed.proj.weight.val().into_data(), original_proj);
+        assert_eq!(
+            target.blocks[0].attn.qkv.linear.weight.val().into_data(),
+            original_qkv
+        );
+
+        // 3. Unused extra tensor -> MetaLoadError::Incomplete with non-empty `unused`, self untouched.
+        let mut extra_tensors = base_tensors.clone();
+        extra_tensors.push((
+            "unexpected.weight".to_string(),
+            "FloatStorage",
+            vec![2],
+            vec![0u8; 8],
+        ));
+        let pth_extra = TempFile::new("vit_extra.pth");
+        write_pytorch_pth(pth_extra.path(), &extra_tensors);
+        let err = target.load_meta_pytorch(pth_extra.path()).unwrap_err();
+        match err {
+            MetaLoadError::Incomplete(res) => assert!(!res.unused.is_empty(), "{res}"),
+            other => panic!("expected MetaLoadError::Incomplete for extra tensor, got {other:?}"),
+        }
+        assert_eq!(target.cls_token.val().into_data(), original_cls);
+        assert_eq!(target.patch_embed.proj.weight.val().into_data(), original_proj);
+
+        // 4. Non-contiguous block indices (`blocks.2.*` instead of `blocks.1.*`) are NOT silently
+        //    renumbered because `meta_pytorch_store` disables `map_indices_contiguous`.
+        let mut gap_tensors = base_tensors;
+        for (name, ..) in &mut gap_tensors {
+            if let Some(rest) = name.strip_prefix("blocks.1.") {
+                *name = format!("blocks.2.{rest}");
+            }
+        }
+        let pth_gap = TempFile::new("vit_gap.pth");
+        write_pytorch_pth(pth_gap.path(), &gap_tensors);
+        let err = target.load_meta_pytorch(pth_gap.path()).unwrap_err();
+        match err {
+            MetaLoadError::Incomplete(res) => {
+                assert!(!res.missing.is_empty() && !res.unused.is_empty(), "{res}");
+            }
+            other => panic!("expected MetaLoadError::Incomplete for block gap, got {other:?}"),
+        }
+        assert_eq!(target.cls_token.val().into_data(), original_cls);
+    }
 }

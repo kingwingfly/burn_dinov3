@@ -1,6 +1,6 @@
 use std::{env, path::Path, process::Command};
 
-use burn::tensor::{Bool, Device, Tensor};
+use burn::tensor::{Bool, DType, Device, Tensor};
 use burn_dinov3::{DinoVisionTransformer, vit_base, vit_small, vit_small_plus};
 
 #[test]
@@ -34,10 +34,14 @@ fn pretrained_tokens_match_upstream() {
         );
 
         let mut model = builder(16, &device);
-        let loaded = model
+        model
             .load_meta_pytorch(Path::new(env!("CARGO_MANIFEST_DIR")).join(&path))
             .unwrap();
-        assert!(loaded.unused.is_empty(), "{loaded}");
+        assert_eq!(
+            model.rope_embed.periods.val().dtype(),
+            DType::F32,
+            "{name} rope_embed.periods should be widened to F32 on host"
+        );
 
         let image = (Tensor::arange(0..2 * 3 * 35 * 49, &device)
             .remainder_scalar(251)

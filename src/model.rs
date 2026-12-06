@@ -84,7 +84,15 @@ impl RopePositionEmbedding {
     }
 
     /// Compute `(sin, cos)` tables of shape `[height * width, head_dim]` in `f32`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `height == 0` or `width == 0`.
     pub fn forward(&self, height: usize, width: usize) -> (Tensor<2>, Tensor<2>) {
+        assert!(
+            height > 0 && width > 0,
+            "RoPE grid dimensions must be positive"
+        );
         let device = self.periods.lazy_device();
         let centers = |length: usize| {
             (Tensor::arange(0..length as i64, &device).cast(FloatDType::F32) + 0.5) / length as f32
@@ -102,13 +110,13 @@ impl RopePositionEmbedding {
             coords = coords * scale.unsqueeze::<2>();
         }
         // Each half of the head contains the row frequencies followed by the column frequencies.
-        let angles = coords.unsqueeze_dim::<3>(2) * TAU
-            / self
-                .periods
-                .val()
-                .detach()
-                .cast(FloatDType::F32)
-                .unsqueeze::<3>();
+        let periods = self.periods.val().detach();
+        let periods = if periods.dtype() != DType::F32 {
+            periods.cast(FloatDType::F32)
+        } else {
+            periods
+        };
+        let angles = coords.unsqueeze_dim::<3>(2) * TAU / periods.unsqueeze::<3>();
         let angles = angles.flatten(1, 2);
         let sin = angles.clone().sin();
         let cos = angles.cos();
@@ -143,10 +151,24 @@ pub struct LinearKMaskedBias {
 impl LinearKMaskedBias {
     /// Project `input` of shape `[batch, seq, dim]` into fused QKV `[batch, seq, 3 * dim]`.
     pub fn forward(&self, input: Tensor<3>) -> Tensor<3> {
+        let input_dtype = input.dtype();
         let bias = self.linear.bias.as_ref().map(|b| {
             let bias = b.val();
+            let target_dtype = if bias.dtype().is_float() {
+                FloatDType::from(bias.dtype())
+            } else {
+                FloatDType::from(input_dtype)
+            };
             match &self.bias_mask {
-                Some(mask) => mask.val().detach().cast(FloatDType::from(bias.dtype())) * bias,
+                Some(mask) => {
+                    let mask = mask.val().detach();
+                    let mask = if mask.dtype() != DType::from(target_dtype) {
+                        mask.cast(target_dtype)
+                    } else {
+                        mask
+                    };
+                    mask * bias
+                }
                 None => bias,
             }
         });

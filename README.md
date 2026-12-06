@@ -25,6 +25,8 @@ Download official pretrained weights from [facebookresearch/dinov3](https://gith
 
 ## Loading Meta Checkpoints & Extracting Features
 
+The snippet below requires the `pytorch` feature enabled on `burn` (or `burn_dinov3`):
+
 ```rust no_run
 use burn::{
     store::{ModuleSnapshot, PytorchStore},
@@ -60,7 +62,7 @@ fn main() {
 }
 ```
 
-With the `pytorch` feature enabled (`burn_dinov3 = { version = "0.2", features = ["pytorch"] }`), you can load an official Meta `.pth` checkpoint in one call via `dino.load_meta_pytorch("models/...")?`, or customize the pre-remapped store returned by `meta_pytorch_store("models/...")`.
+With the `pytorch` feature enabled (`burn_dinov3 = { version = "0.2", features = ["pytorch"] }`), prefer `dino.load_meta_pytorch("models/...")?`, which loads atomically, rejects partial/mismatched checkpoints, and widens `bf16` `rope_embed.periods` to `f32` on the host before uploading to the device (required for WebGPU/WGSL). You can also customize the pre-remapped store returned by `meta_pytorch_store("models/...")`.
 
 - `forward(images, masks)` returns all normalized tokens in CLS, storage, then row-major patch order.
 - `forward_cls(images, masks)` returns the global `[batch, embed_dim]` CLS embedding.
@@ -123,7 +125,7 @@ fn main() {
 }
 ```
 
-Use `qkv_weights()`, `attention_weights()`, `mlp_weights()`, or `all_linear_weights()` with `Lora::set_param_group` (and `QLora::new(lora, quantizer)` via `Module::apply_qlora`). All presets are `no_std`-compatible and match both GELU `Mlp` (`fc1`/`fc2`) and `SwiGlu` (`w1`/`w2`/`w3`) blocks.
+Use `qkv_weights()`, `attention_weights()`, `mlp_weights()`, or `all_linear_weights()` with `Lora::set_param_group` (and `QLora::new(lora, quantizer)` via `Module::apply_qlora`, scoping `Quantizer::set_param_group(...)` to the target linear weights so norms, `cls_token`, biases, and `rope_embed.periods` stay unquantized). All presets are `no_std`-compatible and match both GELU `Mlp` (`fc1`/`fc2`) and `SwiGlu` (`w1`/`w2`/`w3`) blocks.
 
 # Tests & Examples
 

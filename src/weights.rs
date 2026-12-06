@@ -7,26 +7,66 @@ pub const META_QKV_KEY_REMAP: (&str, &str) = (r"\.attn\.qkv\.(weight|bias)$", ".
 
 #[cfg(feature = "pytorch")]
 mod pytorch {
+    use alloc::{boxed::Box, vec::Vec};
     use core::fmt;
     use std::path::PathBuf;
 
-    use burn::store::{ApplyResult, ModuleSnapshot, PytorchStore, PytorchStoreError};
+    use burn::{
+        store::{
+            ApplyResult, ModuleAdapter, ModuleContext, ModuleSnapshot, ModuleStore,
+            PyTorchToBurnAdapter, PytorchStore, PytorchStoreError, bridge,
+            burn_pack::Tensor as PackTensor,
+        },
+        tensor::DType,
+    };
 
     use super::META_QKV_KEY_REMAP;
     use crate::model::DinoVisionTransformer;
 
-    /// Create a [`PytorchStore`] pre-configured with [`META_QKV_KEY_REMAP`] for loading official
-    /// Meta DINOv3 `.pth` checkpoints.
+    /// Adapter chained after [`PyTorchToBurnAdapter`] that widens non-`f32` float
+    /// `rope_embed.periods` checkpoint tensors (Meta ViT `.pth` files store them as `bf16`) to
+    /// `f32` on the host before device upload.
+    #[derive(Clone, Default)]
+    struct RopePeriodsF32Adapter;
+
+    impl ModuleAdapter for RopePeriodsF32Adapter {
+        fn adapt(&self, tensor: PackTensor, ctx: ModuleContext<'_>) -> PackTensor {
+            let is_rope_periods = tensor.name == "rope_embed.periods"
+                || (ctx.module_type() == Some("Struct:RopePositionEmbedding")
+                    && tensor.name.rsplit('.').next() == Some("periods"));
+            if is_rope_periods && tensor.dtype.is_float() && tensor.dtype != DType::F32 {
+                let (name, shape) = (tensor.name.clone(), tensor.shape.clone());
+                return bridge::map_data(tensor, name, DType::F32, shape, |data| {
+                    data.convert_dtype(DType::F32)
+                });
+            }
+            tensor
+        }
+
+        fn clone_box(&self) -> Box<dyn ModuleAdapter> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// Create a [`PytorchStore`] pre-configured with [`META_QKV_KEY_REMAP`] and
+    /// `.map_indices_contiguous(false)` for loading official Meta DINOv3 `.pth` checkpoints.
+    ///
+    /// Note that official Meta ViT `.pth` checkpoints store `rope_embed.periods` in `bf16`, and
+    /// [`PytorchStore`] preserves checkpoint dtypes on load. Prefer
+    /// [`DinoVisionTransformer::load_meta_pytorch`], which widens `rope_embed.periods` to `f32`
+    /// on the host before uploading to the compute device (required on backends without `bf16`
+    /// support such as WebGPU/WGSL) and loads atomically.
     pub fn meta_pytorch_store(path: impl Into<PathBuf>) -> PytorchStore {
         PytorchStore::from_file(path)
             .with_key_remapping(META_QKV_KEY_REMAP.0, META_QKV_KEY_REMAP.1)
+            .map_indices_contiguous(false)
     }
 
     /// Errors returned when loading an official Meta PyTorch checkpoint via
     /// [`DinoVisionTransformer::load_meta_pytorch`].
     #[derive(Debug)]
     pub enum MetaLoadError {
-        /// The underlying PyTorch store failed to open, parse, or validate the checkpoint.
+        /// The underlying PyTorch store failed to open or parse the checkpoint.
         Store(PytorchStoreError),
         /// The checkpoint did not match the model completely (unused, missing, or errored tensors).
         Incomplete(ApplyResult),
@@ -59,21 +99,31 @@ mod pytorch {
     }
 
     impl DinoVisionTransformer {
-        /// Load official Meta DINOv3 PyTorch checkpoint weights into this model.
+        /// Load official Meta DINOv3 PyTorch checkpoint weights into this model atomically.
         ///
         /// Uses [`meta_pytorch_store`] to remap Meta's `*.attn.qkv.{weight,bias}` keys onto
-        /// [`LinearKMaskedBias`](crate::model::LinearKMaskedBias) and returns
-        /// [`MetaLoadError::Incomplete`] if any tensor is unused, missing, or fails to apply.
+        /// [`LinearKMaskedBias`](crate::model::LinearKMaskedBias), widens non-`f32` float
+        /// `rope_embed.periods` tensors (stored as `bf16` in official checkpoints) to `f32` on the
+        /// host before uploading to the compute device, and returns [`MetaLoadError::Incomplete`]
+        /// without mutating `self` if any tensor is unused, missing, or fails to apply.
         pub fn load_meta_pytorch(
             &mut self,
             path: impl Into<PathBuf>,
         ) -> Result<ApplyResult, MetaLoadError> {
             let mut store = meta_pytorch_store(path);
-            let result = self.load_from(&mut store)?;
+            let tensors: Vec<_> = store.get_all_tensors()?.values().cloned().collect();
+            let mut candidate = self.clone();
+            let result = candidate.apply(
+                tensors,
+                None,
+                Some(Box::new(PyTorchToBurnAdapter.chain(RopePeriodsF32Adapter))),
+                true,
+            );
             if !result.unused.is_empty() || !result.missing.is_empty() || !result.errors.is_empty()
             {
                 return Err(MetaLoadError::Incomplete(result));
             }
+            *self = candidate;
             Ok(result)
         }
     }

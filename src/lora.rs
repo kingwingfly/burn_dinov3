@@ -31,6 +31,9 @@ pub struct QkvLoraAdapter {
     /// Value up-projection factor with shape `[rank, dim]` (trainable).
     pub b_v: Param<Tensor<2>>,
     /// Scaling factor applied to each low-rank product, typically `alpha / rank`.
+    ///
+    /// Burn records and stores skip scalar fields, so loading saved adapter factors into a newly
+    /// initialized [`QkvLoraAdapter`] uses the destination adapter's `scale`.
     pub scale: f64,
 }
 
@@ -52,12 +55,13 @@ impl Reparameterization for QkvLoraAdapter {
 
     fn apply<const D: usize>(&self, base: Tensor<D>) -> Tensor<D> {
         let delta = self.delta().reshape(base.shape());
-        // Compose at the adapter's dtype for mismatched float bases, while leaving packed
-        // quantized bases untouched so mixed addition dequantizes directly to `delta.dtype()`.
-        let base = if base.dtype().is_float() && base.dtype() != delta.dtype() {
-            base.cast(delta.dtype())
+        // Preserve a dense float base's dtype when adapter factors use a different float dtype,
+        // while leaving packed quantized bases untouched so mixed addition dequantizes directly
+        // to `delta.dtype()`.
+        let delta = if base.dtype().is_float() && base.dtype() != delta.dtype() {
+            delta.cast(FloatDType::from(base.dtype()))
         } else {
-            base
+            delta
         };
         base + delta
     }
@@ -186,18 +190,37 @@ impl Reparameterizer for QkvLora {
 }
 
 /// [`ParamGroup`] matching every attention QKV projection weight (`*.attn.qkv.linear.weight`).
+///
+/// Uses substring matching (`PathMatcher::Include`) intended for initial
+/// [`Module::apply_lora`], [`Module::apply_qlora`], or [`Module::apply_reparameterization`] calls
+/// (rather than post-attachment [`Module::freeze_group`], where nested `*.lora.*` / `*.qkv_lora.*`
+/// descendants also match). When using [`Module::apply_qlora`], scope
+/// `Quantizer::set_param_group(...)` to the target weight group so auxiliary parameters such as
+/// `rope_embed.periods`, norms, biases, and `cls_token` stay unquantized.
 pub fn qkv_weights() -> ParamGroup {
     ParamGroup::from_predicate("attn.qkv.linear.weight")
 }
 
 /// [`ParamGroup`] matching every attention linear weight (`*.attn.qkv.linear.weight` and
 /// `*.attn.proj.weight`).
+///
+/// Uses substring matching (`PathMatcher::Include`) intended for initial
+/// [`Module::apply_lora`], [`Module::apply_qlora`], or [`Module::apply_reparameterization`] calls
+/// (rather than post-attachment [`Module::freeze_group`], where nested adapter descendants also
+/// match). When using [`Module::apply_qlora`], scope `Quantizer::set_param_group(...)` to the
+/// target weight group so non-target parameters stay unquantized.
 pub fn attention_weights() -> ParamGroup {
     ParamGroup::from_any_predicates(vec!["attn.qkv.linear.weight", "attn.proj.weight"])
 }
 
 /// [`ParamGroup`] matching every feed-forward linear weight in both GELU MLP
 /// (`*.mlp.Mlp.{fc1,fc2}.weight`) and SwiGLU (`*.mlp.SwiGlu.{w1,w2,w3}.weight`) blocks.
+///
+/// Uses substring matching (`PathMatcher::Include`) intended for initial
+/// [`Module::apply_lora`], [`Module::apply_qlora`], or [`Module::apply_reparameterization`] calls
+/// (rather than post-attachment [`Module::freeze_group`], where nested adapter descendants also
+/// match). When using [`Module::apply_qlora`], scope `Quantizer::set_param_group(...)` to the
+/// target weight group so non-target parameters stay unquantized.
 pub fn mlp_weights() -> ParamGroup {
     ParamGroup::from_predicates(vec!["mlp.", ".fc1.weight"])
         .fuse(&ParamGroup::from_predicates(vec!["mlp.", ".fc2.weight"]))
@@ -207,6 +230,12 @@ pub fn mlp_weights() -> ParamGroup {
 }
 
 /// [`ParamGroup`] matching every transformer block linear weight (attention and feed-forward).
+///
+/// Uses substring matching (`PathMatcher::Include`) intended for initial
+/// [`Module::apply_lora`], [`Module::apply_qlora`], or [`Module::apply_reparameterization`] calls
+/// (rather than post-attachment [`Module::freeze_group`], where nested adapter descendants also
+/// match). When using [`Module::apply_qlora`], scope `Quantizer::set_param_group(...)` to the
+/// target weight group so non-target parameters stay unquantized.
 pub fn all_linear_weights() -> ParamGroup {
     attention_weights().fuse(&mlp_weights())
 }

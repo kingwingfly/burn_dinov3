@@ -9,6 +9,9 @@ documentation = "https://docs.rs/burn_dinov3"
 description = "DINOv3 with burn & Rust"
 keywords = ["dinov3", "dino", "burn", "vit"]
 
+[package.metadata.docs.rs]
+features = ["pytorch", "safetensors", "store"]
+
 [features]
 default = ["std"]
 std = ["burn/std"]
