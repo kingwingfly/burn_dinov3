@@ -3,13 +3,19 @@
 
 extern crate alloc;
 
+pub mod convnext;
 pub mod lora;
 pub mod model;
 pub mod preprocess;
 pub mod weights;
 
+pub use convnext::{
+    ConvNeXt, ConvNeXtBlock, ConvNeXtConfig, DownsampleLayer, DropPath, convnext_base,
+    convnext_large, convnext_small, convnext_tiny,
+};
 pub use lora::{
-    QkvLora, QkvLoraAdapter, all_linear_weights, attention_weights, mlp_weights, qkv_weights,
+    QkvLora, QkvLoraAdapter, all_linear_weights, attention_weights, convnext_pwconv_weights,
+    mlp_weights, qkv_weights,
 };
 pub use model::{
     DinoFeatures, DinoIntermediateLayer, DinoVisionTransformer, DinoVisionTransformerConfig,
@@ -20,5 +26,5 @@ pub use preprocess::{
     LVD1689M_MEAN, LVD1689M_STD, PretrainNormalization, SAT493M_MEAN, SAT493M_STD,
 };
 #[cfg(feature = "pytorch")]
-pub use weights::{MetaLoadError, meta_pytorch_store};
+pub use weights::{MetaLoadError, meta_convnext_pytorch_store, meta_pytorch_store};
 pub use weights::META_QKV_KEY_REMAP;

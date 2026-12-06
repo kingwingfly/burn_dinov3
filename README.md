@@ -1,11 +1,11 @@
-A pure-Rust implementation of Meta's [DINOv3](https://github.com/facebookresearch/dinov3) Vision Transformer built on [Burn](https://github.com/tracel-ai/burn) 0.22.
+A pure-Rust implementation of Meta's [DINOv3](https://github.com/facebookresearch/dinov3) Vision Transformer and ConvNeXt backbones built on [Burn](https://github.com/tracel-ai/burn) 0.22.
 
 # Features
 
 - **Pure Rust & `no_std` core**: Builds with `default-features = false` (`no_std` + `alloc`), making it ready for embedded targets and WebAssembly (`webgpu` or `flex` backends).
-- **Official Meta checkpoints**: Load pretrained `.pth` weights directly with `META_QKV_KEY_REMAP` or the `pytorch` feature's `DinoVisionTransformer::load_meta_pytorch` / `meta_pytorch_store` helpers, and normalize inputs with `PretrainNormalization` (`Lvd1689m` / `Sat493m`).
-- **Complete ViT backbone suite**: Presets for ViT-S, ViT-S+, ViT-B, ViT-L, ViT-L SAT493M, ViT-L+, ViT-SO400M, ViT-H/2, ViT-H+, ViT-G/2, and ViT-7B, with structured `forward_features`, dense `patch_tokens_2d`, and `get_intermediate_layers`.
-- **Native Burn 0.22 LoRA, QLoRA, and `QkvLora`**: Fine-tune with Burn's built-in `Module::apply_lora` / `Module::apply_qlora` using `ParamGroup` presets (`qkv_weights`, `attention_weights`, `mlp_weights`, `all_linear_weights`), or attach Q/V-only `QkvLora` adapters via `Module::apply_reparameterization` and fold them back into dense weights with `.valid().materialize()`.
+- **Official Meta checkpoints**: Load pretrained `.pth` weights directly with `META_QKV_KEY_REMAP` or the `pytorch` feature's `load_meta_pytorch` / `meta_pytorch_store` (ViT) and `meta_convnext_pytorch_store` (ConvNeXt) helpers, and normalize inputs with `PretrainNormalization` (`Lvd1689m` / `Sat493m`).
+- **Complete ViT & ConvNeXt backbone suites**: ViT presets (ViT-S, ViT-S+, ViT-B, ViT-L, ViT-L SAT493M, ViT-L+, ViT-SO400M, ViT-H/2, ViT-H+, ViT-G/2, ViT-7B) and ConvNeXt presets (Tiny, Small, Base, Large), all with structured `forward_features`, dense `patch_tokens_2d`, and `get_intermediate_layers`.
+- **Native Burn 0.22 LoRA, QLoRA, and `QkvLora`**: Fine-tune with Burn's built-in `Module::apply_lora` / `Module::apply_qlora` using `ParamGroup` presets (`qkv_weights`, `attention_weights`, `mlp_weights`, `all_linear_weights`, `convnext_pwconv_weights`), or attach Q/V-only `QkvLora` adapters via `Module::apply_reparameterization` and fold them back into dense weights with `.valid().materialize()`.
 
 ## Cargo Features
 
@@ -13,7 +13,7 @@ A pure-Rust implementation of Meta's [DINOv3](https://github.com/facebookresearc
 | --- | --- | --- |
 | `std` | yes | Enables standard library support (`burn/std`). Disable for `no_std` + `alloc` / WASM builds. |
 | `store` | no | Enables Burn's checkpoint store tooling (`burn/store`). |
-| `pytorch` | no | Enables `meta_pytorch_store`, `DinoVisionTransformer::load_meta_pytorch`, and `MetaLoadError` (implies `std`). |
+| `pytorch` | no | Enables `meta_pytorch_store`, `meta_convnext_pytorch_store`, `DinoVisionTransformer::load_meta_pytorch`, `ConvNeXt::load_meta_pytorch`, and `MetaLoadError` (implies `std`). |
 | `safetensors` | no | Enables `no_std`-compatible SafeTensors checkpoint support (`burn/safetensors`). |
 | `cuda`, `metal`, `wgpu`, `webgpu` | no | Forwards the corresponding Burn execution backend feature. |
 
@@ -65,29 +65,59 @@ fn main() {
 }
 ```
 
-With the `pytorch` feature enabled (`burn_dinov3 = { version = "0.2", features = ["pytorch"] }`), prefer `dino.load_meta_pytorch("models/...")?`, which loads atomically, rejects partial/mismatched checkpoints, and widens `bf16` `rope_embed.periods` to `f32` on the host before uploading to the device (required for WebGPU/WGSL). You can also customize the pre-remapped store returned by `meta_pytorch_store("models/...")`.
+With the `pytorch` feature enabled (`burn_dinov3 = { version = "0.2", features = ["pytorch"] }`), prefer `dino.load_meta_pytorch("models/...")?` or `convnext.load_meta_pytorch("models/...")?`, which load atomically, reject partial/mismatched checkpoints, and (for ViT) widen `bf16` `rope_embed.periods` to `f32` on the host before uploading to the device (required for WebGPU/WGSL). You can also customize the pre-configured stores returned by `meta_pytorch_store("models/...")` and `meta_convnext_pytorch_store("models/...")`.
 
-- `forward(images, masks)` returns all normalized tokens in CLS, storage, then row-major patch order.
-- `forward_cls(images, masks)` returns the global `[batch, embed_dim]` CLS embedding.
-- `forward_features(images, masks)` splits normalized `cls_token`, `storage_tokens`, `patch_tokens`, raw `prenorm` tokens, and `patch_grid`, with `patch_tokens_2d()` returning `[batch, embed_dim, patch_rows, patch_cols]`.
-- `get_intermediate_layers(images, selection, norm)` returns selected blocks via `LayerSelection::Last(n)` or `LayerSelection::Indices(&[...])`, optionally applying final normalization.
+- `forward(images, masks)` (or `convnext.forward(images)`) returns all normalized tokens in CLS, optional storage, then row-major patch order.
+- `forward_cls(images, masks)` (or `convnext.forward_cls(images)`) returns the global `[batch, embed_dim]` CLS embedding.
+- `forward_features(images, masks)` (or `convnext.forward_features(images)`) splits normalized `cls_token`, `storage_tokens`, `patch_tokens`, raw `prenorm` tokens, and `patch_grid`, with `patch_tokens_2d()` returning `[batch, embed_dim, patch_rows, patch_cols]`.
+- `get_intermediate_layers(images, selection, norm)` returns selected transformer blocks or ConvNeXt stages (`0..4`) via `LayerSelection::Last(n)` or `LayerSelection::Indices(&[...])`, optionally applying final normalization.
 - `forward_local(images, masks)` applies `local_cls_norm` to prefix tokens during training when configured (used by ViT-L SAT493M and ViT-7B).
-- The optional boolean patch mask broadcasts to `[batch, patch_rows * patch_cols]`, replacing each `true` patch with the learned mask token.
+- On ViT backbones, the optional boolean patch mask broadcasts to `[batch, patch_rows * patch_cols]`, replacing each `true` patch with the learned mask token.
 
 Apply the official [image transforms](https://github.com/facebookresearch/dinov3#image-transforms) before inference (`PretrainNormalization::{Lvd1689m, Sat493m}` implements the exact channel mean/std normalization while preserving tensor dtype).
 
 ## Backbone Presets & Configuration
 
-Every preset is available both as a `DinoVisionTransformerConfig::vit_*` constructor (for customizing `in_chans`, `rope_base`, `proj_drop`, `untie_cls_and_patch_norms`, `untie_global_and_local_cls_norm`, or opt-in `rope_rescale_coords`) and as a top-level `vit_*(patch_size, &device)` helper:
+Every ViT preset is available both as a `DinoVisionTransformerConfig::vit_*` constructor (for customizing `in_chans`, `rope_base`, `proj_drop`, `untie_cls_and_patch_norms`, `untie_global_and_local_cls_norm`, or opt-in `rope_rescale_coords`) and as a top-level `vit_*(patch_size, &device)` helper:
 
 - **GELU MLP**: `vit_small`, `vit_base`, `vit_large`, `vit_large_sat` (sets `untie_global_and_local_cls_norm = true` for ViT-L/16 SAT493M), `vit_so400m`, `vit_huge2`, `vit_giant2`.
 - **SwiGLU**: `vit_small_plus`, `vit_large_plus`, `vit_huge_plus`, `vit_7b` (`qkv_bias = false`, `untie_global_and_local_cls_norm = true`).
 
-By default, `rope_rescale_coords` is `None` for deterministic training; opt into upstream random coordinate jitter with `.with_rope_rescale_coords(Some(2.0))`. See the [upstream backbone configurations](https://github.com/facebookresearch/dinov3/blob/main/dinov3/hub/backbones.py) for architecture details.
+By default, `rope_rescale_coords` is `None` for deterministic training; opt into upstream random coordinate jitter with `.with_rope_rescale_coords(Some(2.0))`.
+
+Every ConvNeXt preset is likewise available as a `ConvNeXtConfig::convnext_*` constructor (for customizing `in_chans`, `drop_path_rate`, or `layer_scale_init_value`) and as a top-level `convnext_*(&device)` helper:
+
+- **ConvNeXt**: `convnext_tiny`, `convnext_small`, `convnext_base`, `convnext_large`.
+
+```rust no_run
+use burn::tensor::{Device, Tensor};
+use burn_dinov3::{ConvNeXtConfig, LayerSelection, PretrainNormalization, convnext_tiny};
+
+fn main() {
+    let device = Device::default();
+    let model = convnext_tiny(&device);
+    let _custom = ConvNeXtConfig::convnext_base()
+        .with_drop_path_rate(0.1)
+        .init(&device);
+
+    let images =
+        PretrainNormalization::Lvd1689m.normalize(Tensor::zeros([1, 3, 256, 256], &device));
+    let features = model.forward_features(images.clone());
+    assert_eq!(features.cls_token.dims(), [1, 768]);
+    assert_eq!(features.patch_tokens_2d().dims(), [1, 768, 8, 8]);
+
+    // Multi-scale pyramid features across ConvNeXt stages 0..4 (strides 4, 8, 16, 32).
+    let stages = model.get_intermediate_layers(images, LayerSelection::Last(4), true);
+    assert_eq!(stages[0].patch_tokens_2d().dims(), [1, 96, 64, 64]);
+    assert_eq!(stages[3].patch_tokens_2d().dims(), [1, 768, 8, 8]);
+}
+```
+
+See the [upstream backbone configurations](https://github.com/facebookresearch/dinov3/blob/main/dinov3/hub/backbones.py) for architecture details.
 
 ## Fine-Tuning with LoRA, QLoRA, and `QkvLora`
 
-`DinoVisionTransformer` integrates directly with Burn 0.22's parameter reparameterization API—no wrapper types or model generics required:
+`DinoVisionTransformer` and `ConvNeXt` integrate directly with Burn 0.22's parameter reparameterization API—no wrapper types or model generics required:
 
 ```rust no_run
 use burn::{
@@ -95,7 +125,8 @@ use burn::{
     tensor::{Device, Tensor},
 };
 use burn_dinov3::{
-    DinoVisionTransformerConfig, QkvLora, all_linear_weights, attention_weights, mlp_weights,
+    ConvNeXtConfig, DinoVisionTransformerConfig, QkvLora, all_linear_weights, attention_weights,
+    convnext_pwconv_weights, mlp_weights,
 };
 
 fn main() {
@@ -120,6 +151,10 @@ fn main() {
     let _all = base
         .freeze()
         .apply_lora(Lora::new(8, 16.0).set_param_group(all_linear_weights()));
+    let _convnext = ConvNeXtConfig::convnext_tiny()
+        .init(&device)
+        .freeze()
+        .apply_lora(Lora::new(8, 16.0).set_param_group(convnext_pwconv_weights()));
 
     // Merge adapters into dense weights for zero-overhead inference:
     let merged = qkv_adapted.valid().materialize();
@@ -128,7 +163,7 @@ fn main() {
 }
 ```
 
-Use `qkv_weights()`, `attention_weights()`, `mlp_weights()`, or `all_linear_weights()` with `Lora::set_param_group` (and `QLora::new(lora, quantizer)` via `Module::apply_qlora`, scoping `Quantizer::set_param_group(...)` to the target linear weights so norms, `cls_token`, biases, and `rope_embed.periods` stay unquantized). All presets are `no_std`-compatible and match both GELU `Mlp` (`fc1`/`fc2`) and `SwiGlu` (`w1`/`w2`/`w3`) blocks.
+Use `qkv_weights()`, `attention_weights()`, `mlp_weights()`, `all_linear_weights()`, or `convnext_pwconv_weights()` with `Lora::set_param_group` (and `QLora::new(lora, quantizer)` via `Module::apply_qlora`, scoping `Quantizer::set_param_group(...)` to the target linear weights so norms, `cls_token`, biases, and `rope_embed.periods` stay unquantized). All presets are `no_std`-compatible and match GELU `Mlp` (`fc1`/`fc2`), `SwiGlu` (`w1`/`w2`/`w3`), and `ConvNeXtBlock` pointwise (`pwconv1`/`pwconv2`) projections.
 
 # Tests & Examples
 
@@ -143,10 +178,11 @@ cargo run --locked --features pytorch --example load_lora
 
 Add `--features pytorch,cuda` (or `--features pytorch,metal`) to run examples on GPU.
 
-To compare every output token against the official PyTorch implementation, place the LVD-1689M S/16, S+/16, and B/16 checkpoints in `models/` and make the upstream `dinov3` Python package available (a checkout in `dinov3/` works):
+To compare every output token against the official PyTorch implementation, make the upstream `dinov3` Python package available (a checkout in `dinov3/` works); ViT checkpoint parity also requires the LVD-1689M S/16, S+/16, and B/16 checkpoints in `models/`, whereas ConvNeXt parity generates and cleans up temporary weights automatically:
 
 ```bash
 cargo test --locked --features pytorch --test checkpoints -- --ignored --nocapture
+cargo test --locked --features pytorch --test convnext -- --ignored --nocapture
 ```
 
 Use `BURN_DEVICE=cuda` with `--features pytorch,cuda` to verify on CUDA, and set `PYTHON` if the Python executable with PyTorch and NumPy installed differs from `python3`.
