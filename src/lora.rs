@@ -2,7 +2,8 @@
 //!
 //! Use Burn's native [`Module::apply_lora`] /
 //! [`Module::apply_qlora`] with [`attention_weights`],
-//! [`mlp_weights`], or [`all_linear_weights`] for standard per-matrix LoRA, or use [`QkvLora`] via
+//! [`mlp_weights`], [`all_linear_weights`], or [`convnext_pwconv_weights`] for standard per-matrix
+//! LoRA, or use [`QkvLora`] via
 //! [`Module::apply_reparameterization`] to adapt
 //! only the query (`Q`) and value (`V`) slices of fused attention QKV projections while keeping
 //! the key (`K`) slice frozen.
@@ -242,4 +243,16 @@ pub fn mlp_weights() -> ParamGroup {
 /// target weight group so non-target parameters stay unquantized.
 pub fn all_linear_weights() -> ParamGroup {
     attention_weights().fuse(&mlp_weights())
+}
+
+/// [`ParamGroup`] matching every pointwise linear weight (`*.pwconv1.weight` and
+/// `*.pwconv2.weight`) in [`ConvNeXtBlock`](crate::convnext::ConvNeXtBlock).
+///
+/// Uses substring matching (`PathMatcher::Include`) intended for initial
+/// [`Module::apply_lora`], [`Module::apply_qlora`], or [`Module::apply_reparameterization`] calls
+/// (rather than post-attachment [`Module::freeze_group`], where nested adapter descendants also
+/// match). When using [`Module::apply_qlora`], scope `Quantizer::set_param_group(...)` to the
+/// target weight group so non-target parameters stay unquantized.
+pub fn convnext_pwconv_weights() -> ParamGroup {
+    ParamGroup::from_any_predicates(vec!["pwconv1.weight", "pwconv2.weight"])
 }
