@@ -3,7 +3,7 @@ A pure-Rust implementation of Meta's [DINOv3](https://github.com/facebookresearc
 # Features
 
 - **Pure Rust & `no_std` core**: Builds with `default-features = false` (`no_std` + `alloc`), making it ready for embedded targets and WebAssembly (`webgpu` or `flex` backends).
-- **Official Meta checkpoints**: Load pretrained `.pth` weights directly with `META_QKV_KEY_REMAP` or the `pytorch` feature's `load_meta_pytorch` / `meta_pytorch_store` (ViT) and `meta_convnext_pytorch_store` (ConvNeXt) helpers, and normalize inputs with `PretrainNormalization` (`Lvd1689m` / `Sat493m`).
+- **Official Meta checkpoints**: Load pretrained `.pth` weights directly with `META_QKV_KEY_REMAP` / `META_CONVNEXT_NORM_KEY_REMAP` or the `pytorch` feature's `load_meta_pytorch` / `meta_pytorch_store` (ViT) and `meta_convnext_pytorch_store` (ConvNeXt) helpers, and normalize inputs with `PretrainNormalization` (`Lvd1689m` / `Sat493m`).
 - **Complete ViT & ConvNeXt backbone suites**: ViT presets (ViT-S, ViT-S+, ViT-B, ViT-L, ViT-L SAT493M, ViT-L+, ViT-SO400M, ViT-H/2, ViT-H+, ViT-G/2, ViT-7B) and ConvNeXt presets (Tiny, Small, Base, Large), all with structured `forward_features`, dense `patch_tokens_2d`, and `get_intermediate_layers`.
 - **Native Burn 0.22 LoRA, QLoRA, and `QkvLora`**: Fine-tune with Burn's built-in `Module::apply_lora` / `Module::apply_qlora` using `ParamGroup` presets (`qkv_weights`, `attention_weights`, `mlp_weights`, `all_linear_weights`, `convnext_pwconv_weights`), or attach Q/V-only `QkvLora` adapters via `Module::apply_reparameterization` and fold them back into dense weights with `.valid().materialize()`.
 
@@ -69,7 +69,7 @@ With the `pytorch` feature enabled (`burn_dinov3 = { version = "0.2", features =
 
 - `forward(images, masks)` (or `convnext.forward(images)`) returns all normalized tokens in CLS, optional storage, then row-major patch order.
 - `forward_cls(images, masks)` (or `convnext.forward_cls(images)`) returns the global `[batch, embed_dim]` CLS embedding.
-- `forward_features(images, masks)` (or `convnext.forward_features(images)`) splits normalized `cls_token`, `storage_tokens`, `patch_tokens`, raw `prenorm` tokens, and `patch_grid`, with `patch_tokens_2d()` returning `[batch, embed_dim, patch_rows, patch_cols]`.
+- `forward_features(images, masks)` (or `convnext.forward_features(images)`) splits normalized `cls_token`, `storage_tokens`, `patch_tokens`, unnormalized `prenorm` tokens (`[batch, 1 + num_storage_tokens + patch_height * patch_width, embed_dim]` for ViT; spatial patches only `[batch, patch_height * patch_width, embed_dim]` for ConvNeXt), and `patch_grid`, with `patch_tokens_2d()` returning `[batch, embed_dim, patch_rows, patch_cols]`.
 - `get_intermediate_layers(images, selection, norm)` returns selected transformer blocks or ConvNeXt stages (`0..4`) via `LayerSelection::Last(n)` or `LayerSelection::Indices(&[...])`, optionally applying final normalization.
 - `forward_local(images, masks)` applies `local_cls_norm` to prefix tokens during training when configured (used by ViT-L SAT493M and ViT-7B).
 - On ViT backbones, the optional boolean patch mask broadcasts to `[batch, patch_rows * patch_cols]`, replacing each `true` patch with the learned mask token.

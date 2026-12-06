@@ -1,13 +1,18 @@
 use burn::{
     config::{Config, config_to_json},
-    module::{Lora, Module, ModuleMapper, Param},
+    module::{Lora, Module, ModuleMapper, Param, QLora, Quantizer},
     nn::{LayerNorm, PaddingConfig2d},
     optim::{GradientsParams, SgdConfig},
-    tensor::{DType, Device, FloatDType, Tensor, Tolerance},
+    store::{BurnpackStore, ModuleSnapshot, SafetensorsStore},
+    tensor::{
+        DType, Device, FloatDType, Tensor, Tolerance,
+        quantization::{Calibration, QuantValue},
+    },
 };
 use burn_dinov3::{
-    ConvNeXt, ConvNeXtConfig, DownsampleLayer, DropPath, LayerSelection, convnext_base,
-    convnext_large, convnext_pwconv_weights, convnext_small, convnext_tiny,
+    ConvNeXt, ConvNeXtConfig, DownsampleLayer, DropPath, LayerSelection,
+    META_CONVNEXT_NORM_KEY_REMAP, convnext_base, convnext_large, convnext_pwconv_weights,
+    convnext_small, convnext_tiny,
 };
 
 fn assert_layer_norm_eps_1e6(norm: &LayerNorm, dim: usize, device: &Device) {
@@ -607,17 +612,31 @@ fn mixed_precision_f16_forward_and_pwconv_lora_backward() {
     impl ModuleMapper for CastFloats {
         fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
             let dtype = self.dtype;
-            param.map(|tensor| tensor.detach().cast(dtype))
+            param.map(|tensor| {
+                let req = tensor.is_require_grad();
+                tensor.detach().cast(dtype).detach().set_require_grad(req)
+            })
         }
     }
 
     let device = Device::flex().autodiff();
-    let model = ConvNeXtConfig::new([1, 1, 1, 1], [4, 8, 16, 24])
+    let base = ConvNeXtConfig::new([1, 1, 1, 1], [4, 8, 16, 24])
         .with_layer_scale_init_value(1.0)
         .init(&device)
         .map(&mut CastFloats {
             dtype: FloatDType::F16,
-        })
+        });
+    let x = (Tensor::arange(0..3 * 64 * 96, &device)
+        .remainder_scalar(251)
+        .float()
+        / 125.0
+        - 1.0)
+        .reshape([1, 3, 64, 96])
+        .cast(FloatDType::F16);
+    let x_valid = x.clone().without_autodiff();
+    let baseline = base.valid().forward(x_valid.clone());
+
+    let model = base
         .freeze()
         .apply_lora(Lora::new(2, 4.0).set_param_group(convnext_pwconv_weights()));
 
@@ -634,13 +653,6 @@ fn mixed_precision_f16_forward_and_pwconv_lora_backward() {
         }
     }
 
-    let x = (Tensor::arange(0..3 * 64 * 96, &device)
-        .remainder_scalar(251)
-        .float()
-        / 125.0
-        - 1.0)
-        .reshape([1, 3, 64, 96])
-        .cast(FloatDType::F16);
     let tokens = model.forward(x.clone());
     assert_eq!(tokens.dims(), [1, 7, 24]);
     assert_eq!(tokens.dtype(), DType::F16);
@@ -650,7 +662,12 @@ fn mixed_precision_f16_forward_and_pwconv_lora_backward() {
     assert_eq!(features.patch_tokens.dtype(), DType::F16);
     assert_eq!(features.patch_tokens_2d().dims(), [1, 24, 2, 3]);
 
-    let grads = tokens.cast(FloatDType::F32).sum().backward();
+    let grads = model
+        .forward_cls(x.clone())
+        .cast(FloatDType::F32)
+        .select_dim::<1>(1, 0)
+        .sum()
+        .backward();
     for stage in &model.stages {
         for block in stage {
             assert!(block.pwconv1.weight.base().grad(&grads).is_none());
@@ -665,8 +682,15 @@ fn mixed_precision_f16_forward_and_pwconv_lora_backward() {
         }
     }
 
-    let x_valid = x.without_autodiff();
+    let mut optim = SgdConfig::new().init();
+    let grad_params = GradientsParams::from_grads(grads, &model);
+    let model = optim.step(0.5, model, grad_params);
+
     let expected = model.valid().forward(x_valid.clone());
+    assert_ne!(
+        expected.clone().cast(FloatDType::F32).into_data(),
+        baseline.cast(FloatDType::F32).into_data()
+    );
     let merged = model.valid().materialize();
     assert_eq!(merged.stages[0][0].pwconv1.weight.val().dtype(), DType::F16);
     let actual = merged.forward(x_valid);
@@ -680,20 +704,515 @@ fn mixed_precision_f16_forward_and_pwconv_lora_backward() {
         );
 }
 
-#[cfg(feature = "pytorch")]
 #[test]
-fn meta_convnext_pytorch_load_reports_missing_file() {
-    use burn_dinov3::{MetaLoadError, meta_convnext_pytorch_store};
+fn active_f16_drop_path_computes_scale_without_nan_and_propagates_grads() {
+    struct CastFloats {
+        dtype: FloatDType,
+    }
 
+    impl ModuleMapper for CastFloats {
+        fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+            let dtype = self.dtype;
+            param.map(|tensor| {
+                let req = tensor.is_require_grad();
+                tensor.detach().cast(dtype).detach().set_require_grad(req)
+            })
+        }
+    }
+
+    let device = Device::flex().autodiff();
+
+    // Extreme drop_path_rate where `keep_prob` underflows F16 to 0.0 must not produce 0/0 = NaN.
+    let extreme_dp = DropPath::new(1.0 - 1e-10);
+    let probe = Tensor::<4>::ones([8, 4, 2, 2], &device).cast(FloatDType::F16);
+    let dropped = extreme_dp.forward(probe);
+    assert_eq!(dropped.dtype(), DType::F16);
+    let dropped_vals = dropped
+        .cast(FloatDType::F32)
+        .into_data()
+        .try_into_vec::<f32>()
+        .unwrap();
+    assert!(
+        dropped_vals.iter().all(|v| !v.is_nan()),
+        "F16 DropPath produced NaN: {dropped_vals:?}"
+    );
+
+    // End-to-end active F16 ConvNeXt with stochastic DropPath in autodiff training mode.
+    let model = ConvNeXtConfig::new([2, 1, 1, 1], [4, 8, 12, 16])
+        .with_drop_path_rate(0.5)
+        .with_layer_scale_init_value(1.0)
+        .init(&device)
+        .map(&mut CastFloats {
+            dtype: FloatDType::F16,
+        });
+    assert!(model.stages[3][0].drop_path.training.is_enabled());
+
+    let x = (Tensor::arange(0..4 * 3 * 32 * 32, &device)
+        .remainder_scalar(251)
+        .float()
+        / 125.0
+        - 1.0)
+        .reshape([4, 3, 32, 32])
+        .cast(FloatDType::F16);
+    let cls = model.forward_cls(x);
+    assert_eq!(cls.dims(), [4, 16]);
+    assert_eq!(cls.dtype(), DType::F16);
+    let cls_vals = cls
+        .clone()
+        .cast(FloatDType::F32)
+        .into_data()
+        .try_into_vec::<f32>()
+        .unwrap();
+    assert!(cls_vals.iter().all(|v| v.is_finite()));
+
+    let grads = cls.cast(FloatDType::F32).select_dim::<1>(1, 0).sum().backward();
+    assert!(model.stages[3][0].pwconv2.weight.grad(&grads).is_some());
+}
+
+#[test]
+fn round_trips_across_record_burnpack_and_safetensors() {
     let device = Device::flex();
-    let mut model = ConvNeXtConfig::new([1, 1, 1, 1], [4, 8, 16, 24]).init(&device);
-    let _store = meta_convnext_pytorch_store("/nonexistent/dinov3_convnext.pth");
+    let config = ConvNeXtConfig::new([1, 1, 2, 1], [4, 8, 16, 24]).with_layer_scale_init_value(1.0);
+    let trained = config.init(&device);
+    let x = (Tensor::arange(0..3 * 64 * 64, &device)
+        .remainder_scalar(251)
+        .float()
+        / 125.0
+        - 1.0)
+        .reshape([1, 3, 64, 64]);
+    let expected = trained.forward(x.clone());
 
-    let err = model
-        .load_meta_pytorch("/nonexistent/dinov3_convnext.pth")
-        .unwrap_err();
-    assert!(matches!(err, MetaLoadError::Store(_)));
-    assert!(!err.to_string().is_empty());
+    // 1. ModuleRecord round-trip
+    let via_record = config.init(&device).load_record(trained.clone().into_record());
+    via_record
+        .forward(x.clone())
+        .into_data()
+        .assert_approx_eq::<f32>(&expected.clone().into_data(), Tolerance::default());
+
+    // 2. BurnpackStore round-trip (preserves `DownsampleLayer::Stem`/`Downsample` enum-tuple paths)
+    let mut bpk_save = BurnpackStore::from_bytes(None);
+    trained.save_into(&mut bpk_save).unwrap();
+    let bpk_bytes = bpk_save.get_bytes().unwrap();
+    let mut bpk_load = BurnpackStore::from_bytes(Some(bpk_bytes));
+    let mut via_bpk = config.init(&device);
+    let bpk_res = via_bpk.load_from(&mut bpk_load).unwrap();
+    assert!(
+        bpk_res.missing.is_empty() && bpk_res.unused.is_empty() && bpk_res.errors.is_empty(),
+        "{bpk_res}"
+    );
+    via_bpk
+        .forward(x.clone())
+        .into_data()
+        .assert_approx_eq::<f32>(&expected.clone().into_data(), Tolerance::default());
+
+    // 3. SafetensorsStore round-trip (both default enum paths and `skip_enum_variants(true)`)
+    for skip_enum_variants in [false, true] {
+        let mut st_save = SafetensorsStore::from_bytes(None).skip_enum_variants(skip_enum_variants);
+        trained.save_into(&mut st_save).unwrap();
+        let st_bytes = st_save.get_bytes().unwrap();
+        let mut st_load =
+            SafetensorsStore::from_bytes(Some(st_bytes)).skip_enum_variants(skip_enum_variants);
+        let mut via_st = config.init(&device);
+        let st_res = via_st.load_from(&mut st_load).unwrap();
+        assert!(
+            st_res.missing.is_empty() && st_res.unused.is_empty() && st_res.errors.is_empty(),
+            "skip_enum_variants={skip_enum_variants}: {st_res}"
+        );
+        via_st
+            .forward(x.clone())
+            .into_data()
+            .assert_approx_eq::<f32>(&expected.clone().into_data(), Tolerance::default());
+    }
+}
+
+#[test]
+fn apply_qlora_with_convnext_pwconv_weights_trains_and_materializes() {
+    let device = Device::flex().autodiff();
+    let x = (Tensor::arange(0..3 * 32 * 32, &device)
+        .remainder_scalar(251)
+        .float()
+        / 125.0
+        - 1.0)
+        .reshape([1, 3, 32, 32]);
+    let x_valid = x.clone().without_autodiff();
+    let scheme = device
+        .settings()
+        .quantization
+        .scheme
+        .with_value(QuantValue::Q8S);
+
+    for scoped in [false, true] {
+        let base = ConvNeXtConfig::new([1, 1, 1, 1], [4, 8, 16, 24])
+            .with_layer_scale_init_value(1.0)
+            .init(&device);
+        let mut quantizer = Quantizer::new(Calibration::MinMax, scheme);
+        if scoped {
+            quantizer.set_param_group(convnext_pwconv_weights());
+        }
+        let lora = Lora::new(2, 4.0).set_param_group(convnext_pwconv_weights());
+        let model = base.freeze().apply_qlora(QLora::new(lora, quantizer));
+
+        assert!(matches!(
+            model.stages[0][0].pwconv1.weight.base().dtype(),
+            DType::QFloat(_)
+        ));
+        if scoped {
+            assert_eq!(model.norm.gamma.val().dtype(), DType::F32);
+        }
+
+        let grads = model
+            .forward_cls(x.clone())
+            .select_dim::<1>(1, 0)
+            .sum()
+            .backward();
+        let adapter = model.stages[3][0].pwconv2.weight.adapter().unwrap();
+        assert!(adapter.a.val().grad(&grads).is_some());
+        assert!(adapter.b.val().grad(&grads).is_some());
+
+        let mut optim = SgdConfig::new().init();
+        let grad_params = GradientsParams::from_grads(grads, &model);
+        let model = optim.step(0.5, model, grad_params);
+
+        let before_merge = model.valid().forward(x_valid.clone());
+        let merged = model.valid().materialize();
+        assert!(merged.stages[0][0].pwconv1.weight.adapter().is_none());
+        merged
+            .forward(x_valid.clone())
+            .into_data()
+            .assert_approx_eq::<f32>(&before_merge.into_data(), Tolerance::absolute(1e-4));
+    }
+}
+
+#[test]
+#[should_panic(expected = "ConvNeXt stem requires spatial dimensions >= 4x4")]
+fn stem_panics_on_spatial_dim_below_4() {
+    let device = Device::flex();
+    let model = ConvNeXtConfig::new([1, 1, 1, 1], [4, 8, 16, 24]).init(&device);
+    let _ = model.forward(Tensor::zeros([1, 3, 3, 32], &device));
+}
+
+#[test]
+#[should_panic(expected = "ConvNeXt downsample requires spatial dimensions >= 2x2")]
+fn full_forward_panics_on_spatial_dim_below_32() {
+    let device = Device::flex();
+    let model = ConvNeXtConfig::new([1, 1, 1, 1], [4, 8, 16, 24]).init(&device);
+    let _ = model.forward(Tensor::zeros([1, 3, 31, 31], &device));
+}
+
+#[test]
+fn stage_0_intermediate_extraction_succeeds_on_4x4_input() {
+    let device = Device::flex();
+    let model = ConvNeXtConfig::new([1, 1, 1, 1], [4, 8, 16, 24]).init(&device);
+    let layers =
+        model.get_intermediate_layers(Tensor::zeros([1, 3, 4, 4], &device), LayerSelection::Indices(&[0]), false);
+    assert_eq!(layers.len(), 1);
+    assert_eq!(layers[0].patch_grid, [1, 1]);
+    assert_eq!(layers[0].patch_tokens.dims(), [1, 1, 4]);
+    assert_eq!(layers[0].cls_token.dims(), [1, 4]);
+}
+
+#[test]
+fn meta_convnext_norm_key_remap_matches_upstream_alias() {
+    assert_eq!(
+        META_CONVNEXT_NORM_KEY_REMAP,
+        (r"^norms\.3\.(weight|bias)$", "norm.$1")
+    );
+}
+
+#[cfg(feature = "pytorch")]
+mod pytorch_tests {
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use burn::{
+        store::{BurnToPyTorchAdapter, ModuleSnapshot, bridge},
+        tensor::{Device, Tensor, Tolerance},
+    };
+    use burn_dinov3::{ConvNeXt, ConvNeXtConfig, MetaLoadError, meta_convnext_pytorch_store};
+
+    static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(name: &str) -> Self {
+            let dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .expect("test binary parent directory");
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("burn_dinov3_convnext_{}_{}_{name}", std::process::id(), id));
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn write_stored_zip(path: &Path, entries: &[(&str, &[u8])]) {
+        let mut buf = Vec::new();
+        let mut central = Vec::new();
+
+        for (name, data) in entries {
+            let offset = buf.len() as u32;
+            let name_bytes = name.as_bytes();
+            let crc = crc32(data);
+            let size = data.len() as u32;
+
+            buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&crc.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(name_bytes);
+            buf.extend_from_slice(data);
+
+            central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+
+        let central_offset = buf.len() as u32;
+        let central_size = central.len() as u32;
+        buf.extend_from_slice(&central);
+
+        let count = entries.len() as u16;
+        buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&central_size.to_le_bytes());
+        buf.extend_from_slice(&central_offset.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+
+        fs::write(path, buf).unwrap();
+    }
+
+    fn push_binunicode(pkl: &mut Vec<u8>, s: &str) {
+        pkl.push(b'X');
+        pkl.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        pkl.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_binint(pkl: &mut Vec<u8>, val: usize) {
+        pkl.push(b'J');
+        pkl.extend_from_slice(&(val as i32).to_le_bytes());
+    }
+
+    fn write_pytorch_pth(path: &Path, tensors: &[(String, Vec<usize>, Vec<u8>)]) {
+        let mut pkl = Vec::new();
+        pkl.extend_from_slice(&[0x80, 0x02]);
+        pkl.push(b'}');
+        pkl.push(b'(');
+
+        let mut storage_entries: Vec<(String, &[u8])> = Vec::with_capacity(tensors.len());
+        for (idx, (name, shape, bytes)) in tensors.iter().enumerate() {
+            let numel: usize = shape.iter().product();
+            let mut strides = vec![1usize; shape.len()];
+            for i in (0..shape.len().saturating_sub(1)).rev() {
+                strides[i] = strides[i + 1] * shape[i + 1];
+            }
+            let key = idx.to_string();
+
+            push_binunicode(&mut pkl, name);
+            pkl.extend_from_slice(b"ctorch._utils\n_rebuild_tensor_v2\n");
+            pkl.push(b'(');
+            pkl.push(b'(');
+            push_binunicode(&mut pkl, "storage");
+            pkl.extend_from_slice(b"ctorch\nFloatStorage\n");
+            push_binunicode(&mut pkl, &key);
+            push_binunicode(&mut pkl, "cpu");
+            push_binint(&mut pkl, numel);
+            pkl.push(b't');
+            pkl.push(b'Q');
+            pkl.extend_from_slice(&[b'K', 0]);
+            pkl.push(b'(');
+            for &dim in shape {
+                push_binint(&mut pkl, dim);
+            }
+            pkl.push(b't');
+            pkl.push(b'(');
+            for &stride in &strides {
+                push_binint(&mut pkl, stride);
+            }
+            pkl.push(b't');
+            pkl.push(0x89);
+            pkl.extend_from_slice(b"ccollections\nOrderedDict\n)R");
+            pkl.push(b't');
+            pkl.push(b'R');
+
+            storage_entries.push((format!("archive/data/{key}"), bytes.as_slice()));
+        }
+
+        pkl.push(b'u');
+        pkl.push(b'.');
+
+        let mut zip_entries: Vec<(&str, &[u8])> = Vec::with_capacity(storage_entries.len() + 2);
+        zip_entries.push(("archive/data.pkl", pkl.as_slice()));
+        zip_entries.push(("archive/version", b"3\n"));
+        for (name, bytes) in &storage_entries {
+            zip_entries.push((name.as_str(), *bytes));
+        }
+        write_stored_zip(path, &zip_entries);
+    }
+
+    fn export_meta_convnext_tensors(model: &ConvNeXt) -> Vec<(String, Vec<usize>, Vec<u8>)> {
+        let collected = model.collect(None, Some(Box::new(BurnToPyTorchAdapter)), true);
+        let mut tensors = Vec::with_capacity(collected.len() + 2);
+        for tensor in collected {
+            let name = tensor.name.clone();
+            let data = bridge::into_data(tensor).unwrap();
+            let shape = data.shape().to_vec();
+            let bytes = data.as_bytes().to_vec();
+            if name == "norm.weight" {
+                tensors.push(("norms.3.weight".to_string(), shape.clone(), bytes.clone()));
+            } else if name == "norm.bias" {
+                tensors.push(("norms.3.bias".to_string(), shape.clone(), bytes.clone()));
+            }
+            tensors.push((name, shape, bytes));
+        }
+        tensors
+    }
+
+    #[test]
+    fn meta_convnext_pytorch_load_reports_missing_file() {
+        let device = Device::flex();
+        let mut model = ConvNeXtConfig::new([1, 1, 1, 1], [4, 8, 16, 24]).init(&device);
+        let _store = meta_convnext_pytorch_store("/nonexistent/dinov3_convnext.pth");
+
+        let err = model
+            .load_meta_pytorch("/nonexistent/dinov3_convnext.pth")
+            .unwrap_err();
+        assert!(matches!(err, MetaLoadError::Store(_)));
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn load_meta_pytorch_deduplicates_norms3_and_rejects_incomplete_without_mutating_self() {
+        let device = Device::flex();
+        let config =
+            ConvNeXtConfig::new([1, 1, 1, 1], [4, 8, 16, 24]).with_layer_scale_init_value(1.0);
+        let source = config.init(&device);
+        let base_tensors = export_meta_convnext_tensors(&source);
+
+        // 1. Valid checkpoint with duplicate `norms.3.{weight,bias}` alias loads cleanly.
+        let pth_ok = TempFile::new("ok.pth");
+        write_pytorch_pth(pth_ok.path(), &base_tensors);
+        let mut loaded = config.init(&device);
+        let res = loaded.load_meta_pytorch(pth_ok.path()).unwrap();
+        assert!(
+            res.missing.is_empty() && res.unused.is_empty() && res.errors.is_empty(),
+            "{res}"
+        );
+        let x = Tensor::arange(0..3 * 32 * 32, &device)
+            .float()
+            .reshape([1, 3, 32, 32])
+            / 1000.0;
+        loaded
+            .forward(x.clone())
+            .into_data()
+            .assert_approx_eq::<f32>(&source.forward(x).into_data(), Tolerance::default());
+
+        // 2. Reject missing tensor, shape mismatch, and extra unused tensor WITHOUT mutating `self`.
+        let mut target = ConvNeXtConfig::new([2, 1, 1, 1], [4, 8, 16, 24])
+            .with_layer_scale_init_value(1.0)
+            .init(&device);
+        let orig_pw = target.stages[0][0].pwconv1.weight.val().into_data();
+        let orig_norm = target.norm.gamma.val().into_data();
+
+        // Depth mismatch ([1,1,1,1] into [2,1,1,1]) -> missing tensors
+        let err = target.load_meta_pytorch(pth_ok.path()).unwrap_err();
+        match err {
+            MetaLoadError::Incomplete(res) => assert!(!res.missing.is_empty(), "{res}"),
+            other => panic!("expected MetaLoadError::Incomplete for missing tensors, got {other:?}"),
+        }
+        assert_eq!(target.stages[0][0].pwconv1.weight.val().into_data(), orig_pw);
+        assert_eq!(target.norm.gamma.val().into_data(), orig_norm);
+
+        // Shape mismatch on `norm.weight`
+        let mut target_same = config.init(&device);
+        let same_pw = target_same.stages[0][0].pwconv1.weight.val().into_data();
+        let same_norm = target_same.norm.gamma.val().into_data();
+        let mut bad_shape = base_tensors.clone();
+        for (name, shape, bytes) in &mut bad_shape {
+            if name == "norm.weight" || name == "norms.3.weight" {
+                *shape = vec![12];
+                *bytes = vec![0u8; 12 * 4];
+            }
+        }
+        let pth_shape = TempFile::new("bad_shape.pth");
+        write_pytorch_pth(pth_shape.path(), &bad_shape);
+        let err = target_same.load_meta_pytorch(pth_shape.path()).unwrap_err();
+        match err {
+            MetaLoadError::Incomplete(res) => assert!(!res.errors.is_empty(), "{res}"),
+            other => panic!("expected MetaLoadError::Incomplete for shape mismatch, got {other:?}"),
+        }
+        assert_eq!(
+            target_same.stages[0][0].pwconv1.weight.val().into_data(),
+            same_pw
+        );
+        assert_eq!(target_same.norm.gamma.val().into_data(), same_norm);
+
+        // Extra unused tensor
+        let mut extra = base_tensors;
+        extra.push(("unexpected.weight".to_string(), vec![2], vec![0u8; 8]));
+        let pth_extra = TempFile::new("extra.pth");
+        write_pytorch_pth(pth_extra.path(), &extra);
+        let err = target_same.load_meta_pytorch(pth_extra.path()).unwrap_err();
+        match err {
+            MetaLoadError::Incomplete(res) => assert!(!res.unused.is_empty(), "{res}"),
+            other => panic!("expected MetaLoadError::Incomplete for unused tensor, got {other:?}"),
+        }
+        assert_eq!(
+            target_same.stages[0][0].pwconv1.weight.val().into_data(),
+            same_pw
+        );
+        assert_eq!(target_same.norm.gamma.val().into_data(), same_norm);
+    }
 }
 
 #[cfg(feature = "pytorch")]

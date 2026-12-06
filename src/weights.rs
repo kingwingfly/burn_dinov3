@@ -5,6 +5,10 @@
 /// `linear` projection (`*.attn.qkv.linear.{weight,bias}`).
 pub const META_QKV_KEY_REMAP: (&str, &str) = (r"\.attn\.qkv\.(weight|bias)$", ".attn.qkv.linear.$1");
 
+/// Regex key remapping `(from_pattern, to_pattern)` mapping Meta ConvNeXt's duplicate
+/// `norms.3.{weight,bias}` alias keys onto `norm.{weight,bias}`.
+pub const META_CONVNEXT_NORM_KEY_REMAP: (&str, &str) = (r"^norms\.3\.(weight|bias)$", "norm.$1");
+
 #[cfg(feature = "pytorch")]
 mod pytorch {
     use alloc::{boxed::Box, vec::Vec};
@@ -20,7 +24,7 @@ mod pytorch {
         tensor::DType,
     };
 
-    use super::META_QKV_KEY_REMAP;
+    use super::{META_CONVNEXT_NORM_KEY_REMAP, META_QKV_KEY_REMAP};
     use crate::{convnext::ConvNeXt, model::DinoVisionTransformer};
 
     /// Adapter chained after [`PyTorchToBurnAdapter`] that converts non-`f32` float
@@ -67,12 +71,20 @@ mod pytorch {
     ///
     /// Upstream DINOv3 registers `self.norm` a second time inside `self.norms[3]`, emitting
     /// duplicate `norms.3.{weight,bias}` alias keys alongside `norm.{weight,bias}`. Remapping
-    /// `norms.3.{weight,bias}` onto `norm.{weight,bias}` deduplicates the alias before
-    /// application so no unexpected unused tensors remain, and disabling contiguous index
-    /// renumbering preserves original stage indices.
+    /// `norms.3.{weight,bias}` onto `norm.{weight,bias}` via [`META_CONVNEXT_NORM_KEY_REMAP`]
+    /// deduplicates the alias before application so no unexpected unused tensors remain, and
+    /// disabling contiguous index renumbering preserves original stage indices.
+    ///
+    /// This deduplication assumes `norms.3.{weight,bias}` and `norm.{weight,bias}` are identical
+    /// aliases (as in official Meta checkpoints, where `model.norms[3] is model.norm`). Custom
+    /// checkpoints with untied, divergent `norm` and `norms.3` tensors will overwrite
+    /// non-deterministically.
     pub fn meta_convnext_pytorch_store(path: impl Into<PathBuf>) -> PytorchStore {
         PytorchStore::from_file(path)
-            .with_key_remapping(r"^norms\.3\.(weight|bias)$", "norm.$1")
+            .with_key_remapping(
+                META_CONVNEXT_NORM_KEY_REMAP.0,
+                META_CONVNEXT_NORM_KEY_REMAP.1,
+            )
             .map_indices_contiguous(false)
     }
 
@@ -143,21 +155,25 @@ mod pytorch {
     }
 
     impl ConvNeXt {
-        /// Load official Meta DINOv3 ConvNeXt PyTorch checkpoint weights into this model.
+        /// Load official Meta DINOv3 ConvNeXt PyTorch checkpoint weights into this model atomically.
         ///
         /// Uses [`meta_convnext_pytorch_store`] to deduplicate Meta's `norms.3.{weight,bias}`
-        /// alias onto `norm.{weight,bias}` and returns [`MetaLoadError::Incomplete`] if any
-        /// tensor is unused, missing, or fails to apply.
+        /// alias onto `norm.{weight,bias}` and returns [`MetaLoadError::Incomplete`] without
+        /// mutating `self` if any tensor is unused, missing, or fails to apply.
         pub fn load_meta_pytorch(
             &mut self,
             path: impl Into<PathBuf>,
         ) -> Result<ApplyResult, MetaLoadError> {
-            let mut store = meta_convnext_pytorch_store(path);
-            let result = self.load_from(&mut store)?;
+            let mut store = meta_convnext_pytorch_store(path)
+                .allow_partial(true)
+                .validate(false);
+            let mut candidate = self.clone();
+            let result = candidate.load_from(&mut store)?;
             if !result.unused.is_empty() || !result.missing.is_empty() || !result.errors.is_empty()
             {
                 return Err(MetaLoadError::Incomplete(result));
             }
+            *self = candidate;
             Ok(result)
         }
     }

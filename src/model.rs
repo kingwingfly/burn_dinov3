@@ -508,19 +508,26 @@ pub struct DinoVisionTransformerConfig {
     pub initializer: Initializer,
 }
 
-/// Structured output from [`DinoVisionTransformer::forward_features`].
+/// Structured output from [`DinoVisionTransformer::forward_features`] and
+/// [`ConvNeXt::forward_features`](crate::convnext::ConvNeXt::forward_features).
 #[derive(Debug, Clone)]
 pub struct DinoFeatures {
     /// Normalized class token with shape `[batch, embed_dim]`.
     pub cls_token: Tensor<2>,
     /// Normalized storage (register) tokens with shape `[batch, num_storage_tokens, embed_dim]`,
-    /// or `None` when the model has no storage tokens.
+    /// or `None` when the backbone has no storage tokens (including [`ConvNeXt`](crate::convnext::ConvNeXt)).
     pub storage_tokens: Option<Tensor<3>>,
     /// Normalized patch tokens in row-major order with shape
     /// `[batch, patch_height * patch_width, embed_dim]`.
     pub patch_tokens: Tensor<3>,
-    /// Unnormalized token sequence after the final block with shape
-    /// `[batch, 1 + num_storage_tokens + patch_height * patch_width, embed_dim]`.
+    /// Unnormalized final-layer token sequence.
+    ///
+    /// - For [`DinoVisionTransformer`], shape is
+    ///   `[batch, 1 + num_storage_tokens + patch_height * patch_width, embed_dim]` (including the
+    ///   CLS and storage prefix tokens).
+    /// - For [`ConvNeXt`](crate::convnext::ConvNeXt), shape is
+    ///   `[batch, patch_height * patch_width, embed_dim]` (spatial patch tokens only, with no CLS
+    ///   prefix, matching upstream `convnext.py`).
     pub prenorm: Tensor<3>,
     /// Spatial patch grid dimensions `[patch_height, patch_width]`.
     pub patch_grid: [usize; 2],
@@ -534,25 +541,29 @@ impl DinoFeatures {
     }
 }
 
-/// Block selection strategy for [`DinoVisionTransformer::get_intermediate_layers`].
+/// Layer or stage selection strategy for [`DinoVisionTransformer::get_intermediate_layers`] and
+/// [`ConvNeXt::get_intermediate_layers`](crate::convnext::ConvNeXt::get_intermediate_layers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayerSelection<'a> {
-    /// Return the final `n` transformer blocks in shallow-to-deep order.
+    /// Return the final `n` transformer blocks (ViT) or stages (ConvNeXt) in shallow-to-deep order.
     Last(usize),
-    /// Return the specified unique 0-based transformer block indices in shallow-to-deep order.
+    /// Return the specified unique 0-based transformer block (ViT) or stage (ConvNeXt) indices in
+    /// shallow-to-deep order.
     Indices(&'a [usize]),
 }
 
-/// Token outputs captured from a single transformer block by
-/// [`DinoVisionTransformer::get_intermediate_layers`].
+/// Token outputs captured from a single transformer block or ConvNeXt stage by
+/// [`DinoVisionTransformer::get_intermediate_layers`] or
+/// [`ConvNeXt::get_intermediate_layers`](crate::convnext::ConvNeXt::get_intermediate_layers).
 #[derive(Debug, Clone)]
 pub struct DinoIntermediateLayer {
     /// Patch tokens in row-major order with shape `[batch, patch_height * patch_width, embed_dim]`.
     pub patch_tokens: Tensor<3>,
-    /// Class token with shape `[batch, embed_dim]`.
+    /// Class token with shape `[batch, embed_dim]` (global-average-pooled spatial features for
+    /// [`ConvNeXt`](crate::convnext::ConvNeXt)).
     pub cls_token: Tensor<2>,
     /// Storage (register) tokens with shape `[batch, num_storage_tokens, embed_dim]`,
-    /// or `None` when the model has no storage tokens.
+    /// or `None` when the backbone has no storage tokens (including [`ConvNeXt`](crate::convnext::ConvNeXt)).
     pub storage_tokens: Option<Tensor<3>>,
     /// Spatial patch grid dimensions `[patch_height, patch_width]`.
     pub patch_grid: [usize; 2],

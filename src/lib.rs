@@ -27,4 +27,4 @@ pub use preprocess::{
 };
 #[cfg(feature = "pytorch")]
 pub use weights::{MetaLoadError, meta_convnext_pytorch_store, meta_pytorch_store};
-pub use weights::META_QKV_KEY_REMAP;
+pub use weights::{META_CONVNEXT_NORM_KEY_REMAP, META_QKV_KEY_REMAP};

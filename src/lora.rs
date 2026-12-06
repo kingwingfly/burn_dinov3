@@ -247,6 +247,12 @@ pub fn all_linear_weights() -> ParamGroup {
 
 /// [`ParamGroup`] matching every pointwise linear weight (`*.pwconv1.weight` and
 /// `*.pwconv2.weight`) in [`ConvNeXtBlock`](crate::convnext::ConvNeXtBlock).
+///
+/// Uses substring matching (`PathMatcher::Include`) intended for initial
+/// [`Module::apply_lora`], [`Module::apply_qlora`], or [`Module::apply_reparameterization`] calls
+/// (rather than post-attachment [`Module::freeze_group`], where nested adapter descendants also
+/// match). When using [`Module::apply_qlora`], scope `Quantizer::set_param_group(...)` to the
+/// target weight group so non-target parameters stay unquantized.
 pub fn convnext_pwconv_weights() -> ParamGroup {
     ParamGroup::from_any_predicates(vec!["pwconv1.weight", "pwconv2.weight"])
 }

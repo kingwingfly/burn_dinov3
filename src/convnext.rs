@@ -9,7 +9,7 @@ use burn::{
         Gelu, Initializer, LayerNorm, LayerNormConfig, Linear, PaddingConfig2d,
         conv::{Conv2d, Conv2dConfig},
     },
-    tensor::{Device, Distribution, Tensor},
+    tensor::{DType, Device, Distribution, FloatDType, Tensor},
 };
 
 use crate::model::{DinoFeatures, DinoIntermediateLayer, LayerSelection};
@@ -67,7 +67,7 @@ fn layer_norm_channels_first(norm: &LayerNorm, x: Tensor<4>) -> Tensor<4> {
 pub struct DropPath {
     /// Probability of zeroing out an entire sample in the residual branch.
     pub prob: f64,
-    /// Training mode flag (cleared by [`Module::freeze`]).
+    /// Training mode flag (cleared by [`Module::freeze`] / [`Module::valid`]).
     pub training: Param<Flag>,
 }
 
@@ -99,12 +99,20 @@ impl DropPath {
             shape[0] = x.dims()[0];
         }
         let device = x.device();
-        let mask = Tensor::<D>::random(
+        let input_dtype = x.dtype();
+        let mask_dtype = match input_dtype {
+            DType::F16 | DType::BF16 => DType::F32,
+            other => other,
+        };
+        let mut scale = Tensor::<D>::random(
             shape,
             Distribution::Bernoulli(keep_prob),
-            (&device, x.dtype()),
-        );
-        x * (mask / keep_prob)
+            (&device, mask_dtype),
+        ) / keep_prob;
+        if mask_dtype != input_dtype {
+            scale = scale.cast(FloatDType::from(input_dtype));
+        }
+        x * scale
     }
 }
 
@@ -151,10 +159,28 @@ impl DownsampleLayer {
     }
 
     /// Apply the stem or downsampling layer to an NCHW tensor `[batch, channels, height, width]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the input spatial dimensions are smaller than the convolution kernel (`4x4` for
+    /// [`Self::Stem`], `2x2` for [`Self::Downsample`]).
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        let [_, _, height, width] = x.dims();
         match self {
-            Self::Stem((conv, norm)) => layer_norm_channels_first(norm, conv.forward(x)),
-            Self::Downsample((norm, conv)) => conv.forward(layer_norm_channels_first(norm, x)),
+            Self::Stem((conv, norm)) => {
+                assert!(
+                    height >= 4 && width >= 4,
+                    "ConvNeXt stem requires spatial dimensions >= 4x4, got {height}x{width}"
+                );
+                layer_norm_channels_first(norm, conv.forward(x))
+            }
+            Self::Downsample((norm, conv)) => {
+                assert!(
+                    height >= 2 && width >= 2,
+                    "ConvNeXt downsample requires spatial dimensions >= 2x2, got {height}x{width}"
+                );
+                conv.forward(layer_norm_channels_first(norm, x))
+            }
         }
     }
 }
@@ -449,6 +475,8 @@ impl ConvNeXt {
     /// - [`LayerSelection::Indices`] returns the specified unique stage indices in ascending order.
     /// - When `norm` is `true`, [`Self::norm`] is applied only to the final stage (index `3`);
     ///   earlier stages (`0..3`) use identity normalization, matching upstream.
+    /// - Features are returned on each stage's native spatial grid (matching upstream's default
+    ///   `patch_size = None`, without bilinear resizing).
     ///
     /// # Panics
     ///
