@@ -1,26 +1,38 @@
-use burn::tensor::{Device, Tensor};
-use burn_dinov3::{DinoVisionTransformer, LoRAConfig, vit_small};
-use burn_store::{ModuleSnapshot, PytorchStore};
+use burn::{
+    module::Module,
+    tensor::{Device, Tensor},
+};
+use burn_dinov3::{PretrainNormalization, QkvLora, vit_small};
 
 fn main() {
-    let device = Device::default();
+    let device = Device::default().autodiff();
 
-    let mut dino: DinoVisionTransformer = vit_small(16, Some(LoRAConfig::new(8, 16.0)), &device);
-    let mut store = PytorchStore::from_file("models/dinov3_vits16_pretrain_lvd1689m-08c60483.pth")
-        .with_key_remapping(r"\.attn\.qkv\.(weight|bias)$", ".attn.qkv.linear.$1")
-        .allow_partial(true);
-    let result = dino.load_from(&mut store).unwrap();
-    assert!(
-        result.unused.is_empty()
-            && result
-                .missing
-                .iter()
-                .all(|(key, _)| key.contains(".attn.lora.")),
-        "{result}"
-    );
+    let mut dino = vit_small(16, &device);
+    let result = dino
+        .load_meta_pytorch("models/dinov3_vits16_pretrain_lvd1689m-08c60483.pth")
+        .unwrap();
     println!("{result}");
 
-    dino = dino.no_grad_except_lora();
-    let tokens = dino.forward(Tensor::zeros([1, 3, 256, 256], &device), None);
-    println!("Token shape {:?}", tokens.dims());
+    // Attach Q/V-only LoRA adapters to every fused QKV projection while keeping base weights
+    // and training flags frozen.
+    let dino = dino
+        .freeze()
+        .apply_reparameterization(QkvLora::new(8, 16.0));
+
+    // Alternatively, adapt standard linear layers with Burn's built-in LoRA:
+    //   use burn::module::Lora;
+    //   use burn_dinov3::{all_linear_weights, attention_weights, mlp_weights};
+    //   let dino = dino
+    //       .freeze()
+    //       .apply_lora(Lora::new(8, 16.0).set_param_group(attention_weights()));
+    //   // Or target MLP blocks with `mlp_weights()` or all linear projections with `all_linear_weights()`.
+
+    let image = PretrainNormalization::Lvd1689m.normalize(Tensor::zeros([1, 3, 256, 256], &device));
+    let tokens = dino.forward(image.clone(), None);
+    println!("LoRA training token shape {:?}", tokens.dims());
+
+    // After fine-tuning, fold adapters back into dense weights for zero-overhead inference.
+    let merged = dino.valid().materialize();
+    let eval_tokens = merged.forward(image.without_autodiff(), None);
+    println!("Merged inference token shape {:?}", eval_tokens.dims());
 }

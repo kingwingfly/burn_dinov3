@@ -1,70 +1,151 @@
-With [burn](https://github.com/tracel-ai/burn), This DINOv3 crate is a RIIR of [facebookresearch/dinov3](https://github.com/facebookresearch/dinov3)'s python project.
+A pure-Rust implementation of Meta's [DINOv3](https://github.com/facebookresearch/dinov3) Vision Transformer built on [Burn](https://github.com/tracel-ai/burn) 0.22.
 
 # Features
 
-- Base on burn, so that you can got a cool TUI when training
-- **LoRA is supported**: you can define `LoRA` module youself and inject it into ViT
+- **Pure Rust & `no_std` core**: Builds with `default-features = false` (`no_std` + `alloc`), making it ready for embedded targets and WebAssembly (`webgpu` or `flex` backends).
+- **Official Meta checkpoints**: Load pretrained `.pth` weights directly with `META_QKV_KEY_REMAP` or the `pytorch` feature's `DinoVisionTransformer::load_meta_pytorch` / `meta_pytorch_store` helpers, and normalize inputs with `PretrainNormalization` (`Lvd1689m` / `Sat493m`).
+- **Complete ViT backbone suite**: Presets for ViT-S, ViT-S+, ViT-B, ViT-L, ViT-L SAT493M, ViT-L+, ViT-SO400M, ViT-H/2, ViT-H+, ViT-G/2, and ViT-7B, with structured `forward_features`, dense `patch_tokens_2d`, and `get_intermediate_layers`.
+- **Native Burn 0.22 LoRA, QLoRA, and `QkvLora`**: Fine-tune with Burn's built-in `Module::apply_lora` / `Module::apply_qlora` using `ParamGroup` presets (`qkv_weights`, `attention_weights`, `mlp_weights`, `all_linear_weights`), or attach Q/V-only `QkvLora` adapters via `Module::apply_reparameterization` and fold them back into dense weights with `.valid().materialize()`.
+
+## Cargo Features
+
+| Feature | Default | Description |
+| --- | --- | --- |
+| `std` | yes | Enables standard library support (`burn/std`). Disable for `no_std` + `alloc` / WASM builds. |
+| `store` | no | Enables Burn's checkpoint store tooling (`burn/store`). |
+| `pytorch` | no | Enables `meta_pytorch_store`, `DinoVisionTransformer::load_meta_pytorch`, and `MetaLoadError` (implies `std`). |
+| `safetensors` | no | Enables `no_std`-compatible SafeTensors checkpoint support (`burn/safetensors`). |
+| `cuda`, `metal`, `wgpu`, `webgpu` | no | Forwards the corresponding Burn execution backend feature. |
+
+Burn 0.22 selects backends at runtime through `Device`, so you can also enable a backend such as `flex`, `cuda`, `metal`, `wgpu`, or `webgpu` directly on `burn` in your application crate.
 
 # Usage
 
-Download pretrained model from [facebookresearch/dinov3](https://github.com/facebookresearch/dinov3).
+Download official pretrained weights from [facebookresearch/dinov3](https://github.com/facebookresearch/dinov3).
 
-Load the ViT-S/16 checkpoint with a rank-8 query/value LoRA adapter in each block. Enable a Burn backend such as `flex`, `cuda`, or `metal` in your application. Burn 0.22 selects the backend at runtime through `Device`. Use `None` for the adapter config to load the pretrained backbone on its own.
+## Loading Meta Checkpoints & Extracting Features
 
 ```rust no_run
-use burn::tensor::{Device, Tensor};
-use burn_dinov3::{DinoVisionTransformer, LoRAConfig, vit_small};
-use burn_store::{ModuleSnapshot, PytorchStore};
+use burn::{
+    store::{ModuleSnapshot, PytorchStore},
+    tensor::{Device, Tensor},
+};
+use burn_dinov3::{
+    LayerSelection, META_QKV_KEY_REMAP, PretrainNormalization, vit_small,
+};
 
 fn main() {
     let device = Device::default();
 
-    let mut dino: DinoVisionTransformer = vit_small(16, Some(LoRAConfig::new(8, 16.0)), &device);
+    let mut dino = vit_small(16, &device);
     let mut store = PytorchStore::from_file("models/dinov3_vits16_pretrain_lvd1689m-08c60483.pth")
-        .with_key_remapping(r"\.attn\.qkv\.(weight|bias)$", ".attn.qkv.linear.$1")
-        .allow_partial(true);
+        .with_key_remapping(META_QKV_KEY_REMAP.0, META_QKV_KEY_REMAP.1);
     let result = dino.load_from(&mut store).unwrap();
-    assert!(
-        result.unused.is_empty()
-            && result
-                .missing
-                .iter()
-                .all(|(key, _)| key.contains(".attn.lora.")),
-        "{result}"
-    );
+    assert!(result.unused.is_empty() && result.missing.is_empty(), "{result}");
 
-    dino = dino.no_grad_except_lora();
-    let tokens = dino.forward(Tensor::zeros([1, 3, 256, 256], &device), None);
-    assert_eq!(tokens.dims(), [1, 261, 384]);
+    // Normalize an NCHW [0, 1] RGB batch with LVD-1689M channel statistics.
+    // Use `PretrainNormalization::Sat493m` for satellite checkpoints.
+    let images =
+        PretrainNormalization::Lvd1689m.normalize(Tensor::zeros([1, 3, 256, 256], &device));
+
+    // Structured feature extraction (CLS, storage, patch tokens, and [B, D, H_p, W_p] grid).
+    let features = dino.forward_features(images.clone(), None);
+    assert_eq!(features.cls_token.dims(), [1, 384]);
+    assert_eq!(features.patch_tokens_2d().dims(), [1, 384, 16, 16]);
+
+    // Extract intermediate transformer layers for segmentation or depth heads.
+    let layers = dino.get_intermediate_layers(images, LayerSelection::Last(4), true);
+    assert_eq!(layers.len(), 4);
+    assert_eq!(layers[0].patch_tokens_2d().dims(), [1, 384, 16, 16]);
 }
 ```
 
-`forward` returns all normalized tokens in CLS, storage, then row-major patch order. `forward_cls` returns the upstream image embedding with shape `[batch, embed_dim]`. The boolean patch mask broadcasts to `[batch, patch_rows * patch_cols]`. Each `true` entry replaces that patch with the learned mask token. Apply the official image transforms before inference. [Image transforms](https://github.com/facebookresearch/dinov3#image-transforms)
+With the `pytorch` feature enabled (`burn_dinov3 = { version = "0.2", features = ["pytorch"] }`), you can load an official Meta `.pth` checkpoint in one call via `dino.load_meta_pytorch("models/...")?`, or customize the pre-remapped store returned by `meta_pytorch_store("models/...")`.
 
-Use `vit_small_plus`, `vit_large_plus`, or `vit_huge_plus` for S+, L+, or H+ weights. These checkpoints and `vit_7b` use SwiGLU. The generic `vit_huge2` constructor uses a GELU MLP. For the ViT-L/16 SAT493M checkpoint, set `with_untie_global_and_local_cls_norm(Some(true))` on the large model configuration. `forward_local` applies that checkpoint's local prefix norm on local training crops. [Upstream backbone configurations](https://github.com/facebookresearch/dinov3/blob/main/dinov3/hub/backbones.py)
+- `forward(images, masks)` returns all normalized tokens in CLS, storage, then row-major patch order.
+- `forward_cls(images, masks)` returns the global `[batch, embed_dim]` CLS embedding.
+- `forward_features(images, masks)` splits normalized `cls_token`, `storage_tokens`, `patch_tokens`, raw `prenorm` tokens, and `patch_grid`, with `patch_tokens_2d()` returning `[batch, embed_dim, patch_rows, patch_cols]`.
+- `get_intermediate_layers(images, selection, norm)` returns selected blocks via `LayerSelection::Last(n)` or `LayerSelection::Indices(&[...])`, optionally applying final normalization.
+- `forward_local(images, masks)` applies `local_cls_norm` to prefix tokens during training when configured (used by ViT-L SAT493M and ViT-7B).
+- The optional boolean patch mask broadcasts to `[batch, patch_rows * patch_cols]`, replacing each `true` patch with the learned mask token.
 
-## Loading a 0.1.7 checkpoint
+Apply the official [image transforms](https://github.com/facebookresearch/dinov3#image-transforms) before inference (`PretrainNormalization::{Lvd1689m, Sat493m}` implements the exact channel mean/std normalization while preserving tensor dtype).
 
-Load the original serialized `DinoVisionTransformerConfig` to recover the rounded feed-forward width used by 0.1.7. New configs use the upstream PyTorch width. For a built-in LoRA adapter, pass `old_alpha * rank / embed_dim` as its new alpha to preserve the old multiplier with `alpha / rank` scaling.
+## Backbone Presets & Configuration
 
-For Burnpack, add `.with_remap_pattern(r"\bmlp\.(fc[12])\.", "mlp.Mlp.$1.")` to the store when loading. After `load_from`, call `model.deduplicate_lora_ids()` before training adapters and start with fresh adapter optimizer state. Version 0.1.7 assigned the same parameter IDs to adapters in different blocks. Burnpack restores those IDs along with their weights.
+Every preset is available both as a `DinoVisionTransformerConfig::vit_*` constructor (for customizing `in_chans`, `rope_base`, `proj_drop`, `untie_cls_and_patch_norms`, `untie_global_and_local_cls_norm`, or opt-in `rope_rescale_coords`) and as a top-level `vit_*(patch_size, &device)` helper:
 
-For SafeTensors, use `.skip_enum_variants(true)`. This format uses the adapter IDs from the newly initialized model.
+- **GELU MLP**: `vit_small`, `vit_base`, `vit_large`, `vit_large_sat` (sets `untie_global_and_local_cls_norm = true` for ViT-L/16 SAT493M), `vit_so400m`, `vit_huge2`, `vit_giant2`.
+- **SwiGLU**: `vit_small_plus`, `vit_large_plus`, `vit_huge_plus`, `vit_7b` (`qkv_bias = false`, `untie_global_and_local_cls_norm = true`).
 
-# Tests
+By default, `rope_rescale_coords` is `None` for deterministic training; opt into upstream random coordinate jitter with `.with_rope_rescale_coords(Some(2.0))`. See the [upstream backbone configurations](https://github.com/facebookresearch/dinov3/blob/main/dinov3/hub/backbones.py) for architecture details.
 
-Run `cargo test --locked` for the model tests. Tests and examples use the Flex CPU backend by default. Run `cargo run --locked --features cuda --example load` to load a checkpoint on CUDA, or use `--features metal` on macOS.
+## Fine-Tuning with LoRA, QLoRA, and `QkvLora`
 
-To compare every output token with the official PyTorch implementation, place the LVD1689M S/16, S+/16 and B/16 checkpoints in `models/` and make the upstream Python package available (a checkout in `dinov3/` works). Run `cargo test --locked --test checkpoints -- --ignored --nocapture` on CPU, or `BURN_DEVICE=cuda cargo test --locked --features cuda --test checkpoints -- --ignored --nocapture` on CUDA. Set `PYTHON` to the Python executable with PyTorch and NumPy installed if it differs from `python3`.
+`DinoVisionTransformer` integrates directly with Burn 0.22's parameter reparameterization API—no wrapper types or model generics required:
 
-# Others
+```rust no_run
+use burn::{
+    module::{Lora, Module},
+    tensor::{Device, Tensor},
+};
+use burn_dinov3::{
+    DinoVisionTransformerConfig, QkvLora, all_linear_weights, attention_weights, mlp_weights,
+};
 
-The API will be changed as I like, no sem ver guarentee (although there is likely no big change) in `v0.1`.
+fn main() {
+    let device = Device::default().autodiff();
+    let base = DinoVisionTransformerConfig::vit_small(16).init(&device);
 
-If I found any version is not correct, I'll simply yank it.
+    // 1. Q/V-only LoRA on fused QKV projections (key slice has zero delta):
+    let qkv_adapted = base
+        .clone()
+        .freeze()
+        .apply_reparameterization(QkvLora::new(8, 16.0));
 
-After my finishing fine tuning with this crate, and ensuring the implementation is correct, I'll bump the version up to `v0.2`.
+    // 2. Burn's native LoRA (or `apply_qlora`) with DINOv3 `ParamGroup` presets:
+    let _attn = base
+        .clone()
+        .freeze()
+        .apply_lora(Lora::new(8, 16.0).set_param_group(attention_weights()));
+    let _mlp = base
+        .clone()
+        .freeze()
+        .apply_lora(Lora::new(8, 16.0).set_param_group(mlp_weights()));
+    let _all = base
+        .freeze()
+        .apply_lora(Lora::new(8, 16.0).set_param_group(all_linear_weights()));
 
-# Contribution
+    // Merge adapters into dense weights for zero-overhead inference:
+    let merged = qkv_adapted.valid().materialize();
+    let cls = merged.forward_cls(Tensor::zeros([1, 3, 256, 256], &Device::default()), None);
+    assert_eq!(cls.dims(), [1, 384]);
+}
+```
 
-Let me know if you want to add some functions by giving an issue, so that we'll not confict with each other.
+Use `qkv_weights()`, `attention_weights()`, `mlp_weights()`, or `all_linear_weights()` with `Lora::set_param_group` (and `QLora::new(lora, quantizer)` via `Module::apply_qlora`). All presets are `no_std`-compatible and match both GELU `Mlp` (`fc1`/`fc2`) and `SwiGlu` (`w1`/`w2`/`w3`) blocks.
+
+# Tests & Examples
+
+Tests and examples use the Flex CPU backend by default:
+
+```bash
+cargo test --locked
+cargo test --locked --features pytorch
+cargo run --locked --features pytorch --example load
+cargo run --locked --features pytorch --example load_lora
+```
+
+Add `--features pytorch,cuda` (or `--features pytorch,metal`) to run examples on GPU.
+
+To compare every output token against the official PyTorch implementation, place the LVD-1689M S/16, S+/16, and B/16 checkpoints in `models/` and make the upstream `dinov3` Python package available (a checkout in `dinov3/` works):
+
+```bash
+cargo test --locked --features pytorch --test checkpoints -- --ignored --nocapture
+```
+
+Use `BURN_DEVICE=cuda` with `--features pytorch,cuda` to verify on CUDA, and set `PYTHON` if the Python executable with PyTorch and NumPy installed differs from `python3`.
+
+# Contributing
+
+Please open an issue before starting large changes so work stays coordinated and avoids conflicts.

@@ -2,7 +2,6 @@ use std::{env, path::Path, process::Command};
 
 use burn::tensor::{Bool, Device, Tensor};
 use burn_dinov3::{DinoVisionTransformer, vit_base, vit_small, vit_small_plus};
-use burn_store::{ModuleSnapshot, PytorchStore};
 
 #[test]
 #[ignore = "requires the three official checkpoints in models/, PyTorch, and the dinov3 Python package"]
@@ -12,7 +11,7 @@ fn pretrained_tokens_match_upstream() {
         (
             "vits16",
             "08c60483",
-            vit_small as fn(_, _, _) -> DinoVisionTransformer,
+            vit_small as fn(usize, &Device) -> DinoVisionTransformer,
         ),
         ("vits16plus", "4057cbaa", vit_small_plus),
         ("vitb16", "73cec8be", vit_base),
@@ -34,10 +33,10 @@ fn pretrained_tokens_match_upstream() {
             "incomplete float in {name} reference"
         );
 
-        let mut model = builder(16, None, &device);
-        let mut store = PytorchStore::from_file(Path::new(env!("CARGO_MANIFEST_DIR")).join(path))
-            .with_key_remapping(r"\.attn\.qkv\.(weight|bias)$", ".attn.qkv.linear.$1");
-        let loaded = model.load_from(&mut store).unwrap();
+        let mut model = builder(16, &device);
+        let loaded = model
+            .load_meta_pytorch(Path::new(env!("CARGO_MANIFEST_DIR")).join(&path))
+            .unwrap();
         assert!(loaded.unused.is_empty(), "{loaded}");
 
         let image = (Tensor::arange(0..2 * 3 * 35 * 49, &device)

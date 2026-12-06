@@ -1142,10 +1142,9 @@ dependencies = [
 
 [[package]]
 name = "burn_dinov3"
-version = "0.1.7"
+version = "0.2.0"
 dependencies = [
  "burn",
- "burn-store",
 ]
 
 [[package]]
