@@ -956,6 +956,8 @@ fn apply_qlora_works_with_default_and_scoped_quantizers() {
     let device = Device::flex().autodiff();
     let x = Tensor::arange(0..48, &device).float().reshape([1, 3, 4, 4]) / 48.0;
     let x_valid = x.clone().without_autodiff();
+    let mask = Tensor::<2, Bool>::from_data([[false, true, false, true]], &device);
+    let mask_valid = Tensor::<2, Bool>::from_data([[false, true, false, true]], &Device::flex());
     let scheme = device
         .settings()
         .quantization
@@ -963,7 +965,9 @@ fn apply_qlora_works_with_default_and_scoped_quantizers() {
         .with_value(QuantValue::Q8S);
 
     for scoped in [false, true] {
-        let base = DinoVisionTransformerConfig::new(2, 8, 1, 1, 2, 2.0).init(&device);
+        let mut base = DinoVisionTransformerConfig::new(2, 8, 1, 1, 2, 2.0).init(&device);
+        base.mask_token =
+            Param::from_tensor(Tensor::arange(1..9, &device).float().reshape([1, 8]) / 8.0);
         let mut quantizer = Quantizer::new(Calibration::MinMax, scheme);
         if scoped {
             quantizer.set_param_group(attention_weights());
@@ -977,6 +981,7 @@ fn apply_qlora_works_with_default_and_scoped_quantizers() {
         ));
         if scoped {
             assert_eq!(model.rope_embed.periods.val().dtype(), DType::F32);
+            assert_eq!(model.mask_token.val().dtype(), DType::F32);
             assert_eq!(
                 model.blocks[0]
                     .attn
@@ -990,6 +995,7 @@ fn apply_qlora_works_with_default_and_scoped_quantizers() {
                 DType::F32
             );
         } else {
+            assert!(matches!(model.mask_token.val().dtype(), DType::QFloat(_)));
             assert!(matches!(
                 model.blocks[0]
                     .attn
@@ -1003,6 +1009,10 @@ fn apply_qlora_works_with_default_and_scoped_quantizers() {
                 DType::QFloat(_)
             ));
         }
+
+        let masked_train = model.forward(x.clone(), Some(&mask));
+        assert_eq!(masked_train.dims(), [1, 6, 8]);
+        assert_eq!(masked_train.dtype(), DType::F32);
 
         let grads = model
             .forward_cls(x.clone(), None)
@@ -1019,12 +1029,23 @@ fn apply_qlora_works_with_default_and_scoped_quantizers() {
 
         let before_merge = model.valid().forward(x_valid.clone(), None);
         assert_eq!(before_merge.dtype(), DType::F32);
+        let before_merge_masked = model.valid().forward(x_valid.clone(), Some(&mask_valid));
+        assert_eq!(before_merge_masked.dims(), [1, 6, 8]);
+        assert_eq!(before_merge_masked.dtype(), DType::F32);
+        assert_ne!(
+            before_merge_masked.clone().into_data(),
+            before_merge.clone().into_data()
+        );
         let merged = model.valid().materialize();
         assert!(merged.blocks[0].attn.qkv.linear.weight.adapter().is_none());
         merged
             .forward(x_valid.clone(), None)
             .into_data()
             .assert_approx_eq::<f32>(&before_merge.into_data(), Tolerance::absolute(1e-4));
+        merged
+            .forward(x_valid.clone(), Some(&mask_valid))
+            .into_data()
+            .assert_approx_eq::<f32>(&before_merge_masked.into_data(), Tolerance::absolute(1e-4));
     }
 }
 
@@ -1334,6 +1355,7 @@ mod pytorch_tests {
     };
 
     use burn::{
+        module::Param,
         store::{ApplyResult, BurnToPyTorchAdapter, ModuleSnapshot, bridge},
         tensor::{DType, Device, Tensor, Tolerance},
     };
@@ -1566,10 +1588,14 @@ mod pytorch_tests {
     }
 
     #[test]
-    fn load_meta_pytorch_widens_bf16_rope_periods_to_f32_on_host() {
+    fn load_meta_pytorch_converts_bf16_rope_periods_to_f32_on_host() {
         let device = Device::flex();
-        let config = DinoVisionTransformerConfig::new(2, 8, 1, 1, 2, 2.0);
-        let source = config.init(&device);
+        // `embed_dim = 8, num_heads = 1` -> `head_dim = 8` -> 2 RoPE periods (defaults `[1.0, 10.0]`).
+        let config = DinoVisionTransformerConfig::new(2, 8, 1, 1, 1, 2.0);
+        let mut source = config.init(&device);
+        source.rope_embed.periods =
+            Param::from_tensor(Tensor::<1>::from_data([3.25_f32, 12.5_f32], &device))
+                .set_require_grad(false);
         let expected_periods_f32 = source
             .rope_embed
             .periods
@@ -1577,12 +1603,20 @@ mod pytorch_tests {
             .into_data()
             .convert_dtype(DType::BF16)
             .convert_dtype(DType::F32);
+        assert_eq!(
+            expected_periods_f32.clone().try_into_vec::<f32>().unwrap(),
+            vec![3.25_f32, 12.5_f32]
+        );
 
         let pth = TempFile::new("vit_bf16_rope.pth");
         let tensors = export_meta_vit_tensors(&source, true);
         write_pytorch_pth(pth.path(), &tensors);
 
         let mut loaded = config.init(&device);
+        assert_ne!(
+            loaded.rope_embed.periods.val().into_data(),
+            expected_periods_f32
+        );
         let result = loaded.load_meta_pytorch(pth.path()).unwrap();
         assert!(
             result.missing.is_empty() && result.unused.is_empty() && result.errors.is_empty(),
@@ -1592,6 +1626,16 @@ mod pytorch_tests {
         assert_eq!(
             loaded.rope_embed.periods.val().into_data(),
             expected_periods_f32
+        );
+        assert_eq!(
+            loaded
+                .rope_embed
+                .periods
+                .val()
+                .into_data()
+                .try_into_vec::<f32>()
+                .unwrap(),
+            vec![3.25_f32, 12.5_f32]
         );
 
         let x = Tensor::arange(0..48, &device).float().reshape([1, 3, 4, 4]) / 48.0;

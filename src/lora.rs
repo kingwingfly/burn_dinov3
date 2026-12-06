@@ -114,6 +114,10 @@ impl QkvLora {
     }
 
     /// Set the floating-point dtype used for the adapter factors.
+    ///
+    /// On a dense float base, the adapter delta is cast to the base weight's dtype during
+    /// materialization. On a quantized (`QFloat`) base, this sets the dequantized effective weight
+    /// dtype (matching Burn's [`Lora`](burn::module::Lora)) and should match activation precision.
     pub fn set_dtype(mut self, dtype: FloatDType) -> Self {
         self.dtype = Some(dtype);
         self

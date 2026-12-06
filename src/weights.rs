@@ -23,7 +23,7 @@ mod pytorch {
     use super::META_QKV_KEY_REMAP;
     use crate::model::DinoVisionTransformer;
 
-    /// Adapter chained after [`PyTorchToBurnAdapter`] that widens non-`f32` float
+    /// Adapter chained after [`PyTorchToBurnAdapter`] that converts non-`f32` float
     /// `rope_embed.periods` checkpoint tensors (Meta ViT `.pth` files store them as `bf16`) to
     /// `f32` on the host before device upload.
     #[derive(Clone, Default)]
@@ -53,7 +53,7 @@ mod pytorch {
     ///
     /// Note that official Meta ViT `.pth` checkpoints store `rope_embed.periods` in `bf16`, and
     /// [`PytorchStore`] preserves checkpoint dtypes on load. Prefer
-    /// [`DinoVisionTransformer::load_meta_pytorch`], which widens `rope_embed.periods` to `f32`
+    /// [`DinoVisionTransformer::load_meta_pytorch`], which converts `rope_embed.periods` to `f32`
     /// on the host before uploading to the compute device (required on backends without `bf16`
     /// support such as WebGPU/WGSL) and loads atomically.
     pub fn meta_pytorch_store(path: impl Into<PathBuf>) -> PytorchStore {
@@ -102,7 +102,7 @@ mod pytorch {
         /// Load official Meta DINOv3 PyTorch checkpoint weights into this model atomically.
         ///
         /// Uses [`meta_pytorch_store`] to remap Meta's `*.attn.qkv.{weight,bias}` keys onto
-        /// [`LinearKMaskedBias`](crate::model::LinearKMaskedBias), widens non-`f32` float
+        /// [`LinearKMaskedBias`](crate::model::LinearKMaskedBias), converts non-`f32` float
         /// `rope_embed.periods` tensors (stored as `bf16` in official checkpoints) to `f32` on the
         /// host before uploading to the compute device, and returns [`MetaLoadError::Incomplete`]
         /// without mutating `self` if any tensor is unused, missing, or fails to apply.

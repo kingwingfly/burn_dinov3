@@ -40,6 +40,9 @@ fn main() {
     let device = Device::default();
 
     let mut dino = vit_small(16, &device);
+    // For official Meta checkpoints, prefer enabling the `pytorch` feature and calling
+    // `dino.load_meta_pytorch("models/...")?`, which handles key remapping and host-side
+    // `BF16 -> F32` `rope_embed.periods` conversion automatically.
     let mut store = PytorchStore::from_file("models/dinov3_vits16_pretrain_lvd1689m-08c60483.pth")
         .with_key_remapping(META_QKV_KEY_REMAP.0, META_QKV_KEY_REMAP.1);
     let result = dino.load_from(&mut store).unwrap();

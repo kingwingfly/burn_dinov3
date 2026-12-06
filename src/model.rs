@@ -717,6 +717,7 @@ impl DinoVisionTransformer {
             let replacement = self
                 .mask_token
                 .val()
+                .dequantize()
                 .cast(FloatDType::from(patches.dtype()));
             patches = patches.mask_where(masks, replacement.unsqueeze());
         } else {
