@@ -1,6 +1,6 @@
 [package]
 name = "burn_dinov3"
-version = "0.1.7"
+version = "0.2.0"
 edition = "2024"
 authors = ["kingwingfly <836250617@qq.com>"]
 license = "MIT"
@@ -9,13 +9,34 @@ documentation = "https://docs.rs/burn_dinov3"
 description = "DINOv3 with burn & Rust"
 keywords = ["dinov3", "dino", "burn", "vit"]
 
+[package.metadata.docs.rs]
+features = ["pytorch", "safetensors", "store"]
+
 [features]
+default = ["std"]
+std = ["burn/std"]
+store = ["burn/store"]
+pytorch = ["std", "burn/pytorch"]
+safetensors = ["burn/safetensors"]
 cuda = ["burn/cuda"]
 metal = ["burn/metal"]
+wgpu = ["burn/wgpu"]
+webgpu = ["burn/webgpu"]
 
 [dependencies]
-burn = "0.22.1"
+burn = { version = "0.22.1", default-features = false }
 
 [dev-dependencies]
-burn = { version = "0.22.1", features = ["flex"] }
-burn-store = { version = "0.22.1", features = ["pytorch"] }
+burn = { version = "0.22.1", features = ["flex", "pytorch", "safetensors", "optim"] }
+
+[[example]]
+name = "load"
+required-features = ["pytorch"]
+
+[[example]]
+name = "load_lora"
+required-features = ["pytorch"]
+
+[[test]]
+name = "checkpoints"
+required-features = ["pytorch"]
